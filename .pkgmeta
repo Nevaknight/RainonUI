@@ -34,3 +34,19 @@ ignore:
   - Media/Icons/README.txt
   - Media/Sounds/README.txt
   - OrderQueueLocal.lua
+  - WTF
+  - SavedVariables
+  - RainonUI.lua
+  - RainonUI_Forever.lua
+  - session-notes.md
+  - _FIX_IT_ADDON.md
+  - _WIKI
+  - _INDEX
+  - Backup
+  - Backups
+  - Media/AGENTS.md
+  - Media/CLAUDE.md
+  - Media/Icons/AGENTS.md
+  - Media/Icons/CLAUDE.md
+  - Media/Sounds/AGENTS.md
+  - Media/Sounds/CLAUDE.md

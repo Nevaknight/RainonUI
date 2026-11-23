@@ -1,6 +1,5 @@
 # RainonUI — Changelog
 
-## 1.9.1
+## 1.9.2
 
-- Fixed an unintended reset of Order Queue statistics in the public build.
-- Replaced sample character names with generic labels.
+- Updated release packaging to exclude copied settings, backup files, and development notes.
