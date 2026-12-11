@@ -82,6 +82,8 @@ ns.defaults = {
         -- Плашки у окна профессии (02.11): «Предметы профессии» и закрепление места
         profItemsPanel = true,
         profPanelsLock = false,
+        profQuestAuto = false,
+        profQuestReagents = {},
         oqAutoOpen = true,      -- (02.11) вкладка «Клиент» — очередь заказов, вкладка крафта — «Знания и заряды»
         -- Звук при предложении воскрешения (окно «Воскреснуть»)
         resurrectSoundOn = false,   -- звук, когда ТЕБЯ воскрешают (окно «Воскреснуть»)
@@ -90,6 +92,7 @@ ns.defaults = {
         resCastSound = nil,         -- ИМЯ звука из LibSharedMedia (nil → дефолт)
         -- Звук при завершении события «Сбор изобилия» (дан-дан). 384 = плашка
         -- «ЗАВЕРШЕНО / Событие завершено!». Рядом других событий нет, точного ID хватает.
+        abundanceAuto = true,        -- задание и платный сбор Изобилия
         abundanceSoundOn = true,     -- играть звук на завершении изобилия
         abundanceSound = nil,        -- ИМЯ звука из LibSharedMedia (nil → дефолт)
         abundanceEventToastID = 384, -- eventToastID плашки завершения
@@ -124,6 +127,9 @@ ns.defaults = {
         testBarColor = "pink",-- цвет полосы (ключ из TestBar.COLORS)
         -- Вкладка «Тест»: «Очередь заказов» у окна профессии (OrderQueue.lua). ВЫКЛ.
         orderQueue = false,
+        craftTimer = true,
+        autoVellum = true,
+        missingRecipesAuto = false,
         concCraft = true, -- окно «Крафт за концентрацию»
         concCraftBuffs = true, -- баффы перед крафтом за концентрацию
     },
@@ -241,6 +247,53 @@ function ns.C(hex, text) return "|cFF" .. hex .. text .. "|r" end
 
 function ns.Print(text)
     print("|cFF33937FRainonUI:|r " .. text)
+end
+
+local PROFESSION_MACROS = {
+    { name = "0.0_RainonUI", body = "/use item:246585" },
+    { name = "0.1_RainonUI", body = "/use item:245650\n/use item:245651" },
+    { name = "1_ЗАКАЗЫ", oldName = "0.2_RainonUI", body = "/rsorders next", icon = 876476 },
+    { name = "1_КОНЦЕНТРАЦИЯ", oldName = "RS Concentration", body = "/click RainonUIConcentrationMacro", currency = 3161 },
+    { name = "1_ЗАРЯДЫ", oldName = "RS Cooldown Crafts", body = "/click RainonUICooldownsMacro", icon = 134377 },
+}
+
+function ns.CreateProfessionMacros()
+    if InCombatLockdown() then
+        ns.Print("нельзя создавать или обновлять макросы в бою.")
+        return
+    end
+
+    local created, updated, failed, full = 0, 0, 0, 0
+    for _, macro in ipairs(PROFESSION_MACROS) do
+        local index = GetMacroIndexByName(macro.name)
+        if index == 0 and macro.oldName then index = GetMacroIndexByName(macro.oldName) end
+
+        local icon = macro.icon or 134400
+        if macro.currency then
+            local currency = C_CurrencyInfo.GetCurrencyInfo(macro.currency)
+            icon = currency and currency.iconFileID or "Interface\\Icons\\ui_concentration"
+        end
+
+        -- EditMacro сохраняет ссылки на макрос с панели, даже если имя меняется.
+        local ok, savedIndex
+        if index > 0 then
+            ok, savedIndex = pcall(EditMacro, index, macro.name, icon, macro.body)
+        elseif GetNumMacros() < Constants.MacroConsts.MAX_ACCOUNT_MACROS then
+            ok, savedIndex = pcall(CreateMacro, macro.name, icon, macro.body, false)
+        else
+            full = full + 1
+        end
+
+        if ok and savedIndex and savedIndex > 0 then
+            if index > 0 then updated = updated + 1 else created = created + 1 end
+        elseif ok ~= nil then
+            failed = failed + 1
+        end
+    end
+
+    ns.Print(("Макросы (/macro). Создано %d, обновлено %d."):format(created, updated))
+    if full > 0 then ns.Print(("Нет места в общих макросах для %d макросов."):format(full)) end
+    if failed > 0 then ns.Print(("Не удалось сохранить %d макросов."):format(failed)) end
 end
 
 -- Чекбокс в СОВРЕМЕННОМ стиле Blizzard (как в Настройках 12.0). Если шаблон

@@ -1150,7 +1150,11 @@ local function CreateOptionsWindow()
             cb:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                 GameTooltip:SetText(label, 1, 1, 1)
-                GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
+                if type(tip) == "function" then
+                    tip()
+                else
+                    GameTooltip:AddLine(tip, 0.8, 0.8, 0.8, true)
+                end
                 GameTooltip:Show()
             end)
             cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1331,6 +1335,55 @@ local function CreateOptionsWindow()
         end
         y = ProfessionSectionHeader(profPanel, "Дополнительные настройки", y - 8) - 11
 
+        ProfFeatureCB("craftTimer", "Таймер крафта",
+            "Показывает время до конца всей партии. Таймер можно перетащить.", ns.ApplyCraftTimer)
+
+        ProfFeatureCB("autoVellum", "Автоподстановка свитка",
+            "При выборе подходящих чар подставляет материал для свитка из сумок, если предмет ещё не выбран.")
+
+        local function AddMissingRecipeHelp(automatic)
+            local function Line(message) GameTooltip:AddLine(message, 0.8, 0.8, 0.8, true) end
+            if automatic then
+                Line("С галочкой проверка запускается один раз при открытии своей профессии. Без галочки можно проверить вручную.")
+            else
+                Line("Открой свою профессию и нажми кнопку. Ручная проверка также доступна командой /rsrecipes.")
+            end
+            GameTooltip:AddLine(" ")
+            Line("1. RainonUI смотрит историю крафтов по заказам у других персонажей этого аккаунта.")
+            Line("2. В таблице остаются рецепты из этой истории, которые текущий персонаж ещё не выучил в открытой профессии.")
+            Line("3. RainonUI ищет предмет, который учит рецепту, и берёт цену из Auctionator. Стоимость в других валютах и рецепты без цены показаны отдельно.")
+            GameTooltip:AddLine(" ")
+            Line("4. Результат сохраняется для этого персонажа и профессии. Кнопка «Все персонажи» складывает сохранённые результаты.")
+            Line("Проверка только показывает таблицу. Она не покупает рецепты и не сканирует аукцион.")
+        end
+        ProfFeatureCB("missingRecipesAuto", "Проверять недостающие рецепты при открытии профессии",
+            function() AddMissingRecipeHelp(true) end)
+        local missingRecipes = CreateFrame("Button", nil, profPanel, "UIPanelButtonTemplate")
+        missingRecipes:SetSize(202, 22)
+        missingRecipes:SetPoint("TOPLEFT", 10, y)
+        missingRecipes:SetText("Проверить рецепты")
+        missingRecipes:SetScript("OnClick", function() ns.ScanMissingRecipes() end)
+        missingRecipes:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText("Проверить рецепты", 1, 1, 1)
+            AddMissingRecipeHelp(false)
+            GameTooltip:Show()
+        end)
+        missingRecipes:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        local allRecipes = CreateFrame("Button", nil, profPanel, "UIPanelButtonTemplate")
+        allRecipes:SetSize(148, 22)
+        allRecipes:SetPoint("LEFT", missingRecipes, "RIGHT", 8, 0)
+        allRecipes:SetText("Все персонажи")
+        allRecipes:SetScript("OnClick", function() ns.ShowAllMissingRecipes() end)
+        allRecipes:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText("Все персонажи", 1, 1, 1)
+            GameTooltip:AddLine("Показывает рецепты по никам и общую сумму известных цен. Сначала проверь нужные профессии на каждом персонаже этого аккаунта.", 0.8, 0.8, 0.8, true)
+            GameTooltip:Show()
+        end)
+        allRecipes:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        y = y - 28
+
         local moxieCB = ns.MakeCheckButton(profPanel)
         moxieCB:SetSize(24, 24)
         moxieCB:SetPoint("TOPLEFT", 10, y)
@@ -1369,6 +1422,32 @@ local function CreateOptionsWindow()
             " Харанирский флакон — светятся, если баффа нет, клик как раньше; Золотая звезда, Индикатор изобретательности, Коллектор" ..
             " перепроизводства, Наводчик находчивости — иконка и сколько есть усилителей крафта" ..
             " (сумки + банк + банк отряда). Наведи на иконку — подробности и сколько частей.", RefreshPanels)
+
+        if ns.ProfessionQuests then
+            y = ProfessionSectionHeader(profPanel, "Авто сдача задания", y - 8) - 11
+            ProfFeatureCB("profQuestAuto", "Брать и сдавать задания профессий",
+                "Задания выдают Камберон, Долотос, Данве, Талмар, Амин, Бемаррин и Капитан Огненная Клятва." ..
+                " Для сдачи заданий Долотоса отметь расходуемые реагенты.")
+            for _, reagent in ipairs(ns.ProfessionQuests.reagents) do
+                local questID = reagent.questID
+                local cb = ns.MakeCheckButton(profPanel)
+                cb:SetSize(24, 24)
+                cb:SetPoint("TOPLEFT", 24, y)
+                cb:SetChecked(ns.db.features.profQuestReagents[questID] == true)
+                cb:SetScript("OnClick", function(self)
+                    ns.db.features.profQuestReagents[questID] = self:GetChecked() and true or false
+                end)
+                local icon = profPanel:CreateTexture(nil, "ARTWORK")
+                icon:SetSize(18, 18)
+                icon:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+                local _, _, _, _, iconID = C_Item.GetItemInfoInstant(reagent.items[1])
+                icon:SetTexture(iconID)
+                local label = profPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+                label:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+                label:SetText("Тратить реагент «" .. reagent.label .. "»")
+                y = y - 28
+            end
+        end
 
         profPanel:SetHeight(-y + 20)
     end
@@ -1598,12 +1677,31 @@ local function CreateOptionsWindow()
             return (ns.Tools and ns.Tools.DefaultSoundName and ns.Tools.DefaultSoundName()) or "None"
         end
         y = SectionHeader("Изобилие", nil, y)
+        if ns.ProfessionQuests then
+            MakeCheck("abundanceAuto", "Автоматизация Изобилия",
+                "Берёт и сдаёт «Изобильные подношения». В окне Дандана запускает сбор" ..
+                " за наибольшее доступное число фрагментов (8, 4, 2 или 1).")
+            y = y - 30
+        end
         SoundRow("abundanceSoundOn", "Звук изобилия",
             "Играет при завершении события «Сбор изобилия» (дан-дан).",
             AbundanceSoundName,
             function(v) ns.db.features.abundanceSound = v; ns.db.features.abundanceSoundOn = true end,
             function() if ns.Tools and ns.Tools.PlaySoundByName then ns.Tools.PlaySoundByName(AbundanceSoundName()) end end)
 
+        y = SectionHeader("Кнопка миникарты", nil, y)
+        local actions = ns.GetMinimapOptions()
+        for _, gesture in ipairs(ns.MinimapGestures) do
+            local key = gesture.key
+            local label = featuresPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+            label:SetPoint("TOPLEFT", 10, y - 4)
+            label:SetText(gesture.text)
+            local dropdown = MakeDropdown(featuresPanel, SELW,
+                function() return ns.GetMinimapBinding(key) end,
+                function(value) ns.SetMinimapBinding(key, value) end, actions)
+            dropdown:SetPoint("TOPLEFT", COL_X, y)
+            y = y - 27
+        end
         featuresPanel:SetHeight(-y + 12)
     end
 
@@ -2355,7 +2453,7 @@ local function CreateOptionsWindow()
         local od = testPanel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
         od:SetPoint("TOPLEFT", PAD, y); od:SetPoint("TOPRIGHT", -PAD, y); od:SetJustifyH("LEFT")
         od:SetText("Окно справа от окна профессии: заказы покровителей и кнопка «Дальше» " ..
-            "(нажатие — только «Сделать», взять и сдать идут сами). Без CraftSim; цены — из Auctionator.")
+            "для принятия и изготовления заказа. Без CraftSim; цены — из Auctionator.")
         y = y - math.ceil(od:GetStringHeight()) - 10
 
         -- (02.11) галка «включить» перенесена во вкладку «Профессии»
@@ -2367,7 +2465,6 @@ local function CreateOptionsWindow()
         -- Пропуск кнопок заказа (как в No Mats No Make). Хранятся в RainonUIOrdersDB.settings.
         local function OQSet() RainonUIOrdersDB = RainonUIOrdersDB or {}; RainonUIOrdersDB.settings = RainonUIOrdersDB.settings or {}; return RainonUIOrdersDB.settings end
         for _, d in ipairs({
-            { "skipStart",      "Сам брать заказ (кнопка «Начать заказ»)" },
             { "skipOwnReagent", "Сам подтверждать «свои реагенты»" },
             { "skipComplete",   "Сам сдавать заказ (кнопка «Завершить заказ»)" },
         }) do
@@ -2469,17 +2566,12 @@ local function CreateOptionsWindow()
     -- Боковые вкладки слева: квадратные ячейки вплотную к рамке окна,
     -- как вкладки гильдейского банка (чёрная подложка + иконка +
     -- слот-рамка UI-Quickslot2 + подсветка выбора CheckButtonHilight).
-    -- index — логический (для PANELS/SelectTab). slot — место в вертикальной
-    -- ленте (если не задан = index); slot="bottom" — отдельная ячейка у
-    -- нижне-левого угла (там, где раньше была кнопка перезагрузки).
-    local function MakeTab(index, iconID, tooltip, slot)
+    -- index — логический (для PANELS/SelectTab), slot — номер иконки и место в ленте.
+    local function MakeTab(index, tooltip, slot)
+        slot = slot or index
         local tab = CreateFrame("Button", nil, f)
         tab:SetSize(36, 36)
-        if slot == "bottom" then
-            tab:SetPoint("BOTTOMRIGHT", f, "BOTTOMLEFT", 1, 8)
-        else
-            tab:SetPoint("TOPRIGHT", f, "TOPLEFT", 1, -56 - ((slot or index) - 1) * 42)
-        end
+        tab:SetPoint("TOPRIGHT", f, "TOPLEFT", 1, -56 - (slot - 1) * 42)
         tab:SetFrameLevel(f:GetFrameLevel() + 2)
 
         tab.bg = tab:CreateTexture(nil, "BACKGROUND")
@@ -2489,7 +2581,7 @@ local function CreateOptionsWindow()
         tab.Icon = tab:CreateTexture(nil, "ARTWORK")
         tab.Icon:SetPoint("TOPLEFT", 2, -2)
         tab.Icon:SetPoint("BOTTOMRIGHT", -2, 2)
-        tab.Icon:SetTexture(iconID)
+        tab.Icon:SetTexture(6033346 + slot - 1)
         tab.Icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 
         -- стандартная квадратная слот-рамка (рисуется с запасом 60х60,
@@ -2524,23 +2616,17 @@ local function CreateOptionsWindow()
         return tab
     end
 
-    MakeTab(1, 237447, "Скрипты")
-    MakeTab(2, 7214192, "Инструменты")
-    -- иконка флакона — у самого заклинания, hardcode IconID был битым
-    local phialTexture = ns.GetSpellTexture and ns.GetSpellTexture(1239755)
-    MakeTab(3, phialTexture or 134756, "Профессии")
-    MakeTab(4, 1030099, "Удобства")
-    MakeTab(5, "Interface\\Icons\\ClassIcon_Paladin", "Паладин")
-    MakeTab(7, 255347, "Подземелья", 6)
+    MakeTab(1, "Скрипты")
+    MakeTab(2, "Инструменты")
+    MakeTab(3, "Профессии")
+    MakeTab(4, "Удобства")
+    MakeTab(5, "Паладин")
+    MakeTab(7, "Подземелья", 6)
     if mutePanel then
-        MakeTab(8, 252188, "Звуки", 7)
+        MakeTab(8, "Звуки", 7)
     end
-    -- «Ссылки» — в ленте под «Звуки» (слот 7) с отступом в одну иконку:
-    -- слот 8 пустой, вкладка на слоте 9.
-    MakeTab(6, 5341597, "Ссылки", 9)
-    -- «Тест» — на свободном слоте 8 (между «Звуки» и «Ссылки»).
-    local testTabIcon = (ns.GetSpellTexture and ns.GetSpellTexture(375576)) or 134400
-    MakeTab(testIndex, testTabIcon, "Тест", 8)
+    MakeTab(testIndex, "Тест", 8)
+    MakeTab(6, "Ссылки", 9)
 
 
     SelectTab(1)

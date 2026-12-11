@@ -224,6 +224,58 @@ end
 -- -------------------------------------------------------------------------
 -- Кнопка миникарты
 -- -------------------------------------------------------------------------
+ns.MinimapGestures = {
+    { key = "LeftButton", text = "ЛКМ", default = "settings" },
+    { key = "RightButton", text = "ПКМ", default = "knowledge" },
+    { key = "MiddleButton", text = "Нажатие колеса" },
+    { key = "Shift-LeftButton", text = "Shift + ЛКМ", default = "poll" },
+    { key = "Shift-RightButton", text = "Shift + ПКМ", default = "reroll" },
+    { key = "Alt-LeftButton", text = "Alt + ЛКМ", default = "tester" },
+    { key = "Alt-RightButton", text = "Alt + ПКМ", default = "knowledge" },
+}
+local minimapActions = {
+    settings = { text = "Настройки", run = function()
+        if SlashCmdList.RAINONUI then SlashCmdList.RAINONUI("") end
+    end },
+    knowledge = { text = "Знания и заряды", run = function()
+        if ns.Knowledge and ns.Knowledge.Toggle then ns.Knowledge:Toggle() end
+    end },
+    poll = { text = "Опрос ключей", run = function()
+        if ns.KeystonePoll and ns.KeystonePoll.Show then ns.KeystonePoll.Show() end
+    end },
+    reroll = { text = "Смена ключа", run = function()
+        if ns.KeyReroll and ns.KeyReroll.ToggleWindow then ns.KeyReroll.ToggleWindow() end
+    end },
+    tester = { text = "Тестовое окно", run = function()
+        if ns.Tester and ns.Tester.Toggle then ns.Tester.Toggle() end
+    end },
+}
+
+function ns.GetMinimapBinding(key)
+    local bindings = ns.db.knowledge.minimapBindings
+    if type(bindings) == "table" then
+        local saved = bindings[key]
+        if saved == "none" or minimapActions[saved] then return saved end
+    end
+    for _, gesture in ipairs(ns.MinimapGestures) do
+        if gesture.key == key then return gesture.default or "none" end
+    end
+    return "none"
+end
+
+function ns.SetMinimapBinding(key, action)
+    if type(ns.db.knowledge.minimapBindings) ~= "table" then ns.db.knowledge.minimapBindings = {} end
+    ns.db.knowledge.minimapBindings[key] = action
+end
+
+function ns.GetMinimapOptions()
+    local options = { { text = "Не назначено", value = "none" } }
+    for _, key in ipairs({ "settings", "knowledge", "poll", "reroll", "tester" }) do
+        options[#options + 1] = { text = minimapActions[key].text, value = key }
+    end
+    return options
+end
+
 local minimapButton
 
 -- Оранжевый «в стиле лого» для названий действий в подсказке.
@@ -258,7 +310,7 @@ local function CreateMinimapButton()
     b:SetFrameStrata("MEDIUM")
     b:SetFrameLevel(8)
     b:SetSize(31, 31)
-    b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    b:RegisterForClicks("LeftButtonUp", "RightButtonUp", "MiddleButtonUp")
     b:RegisterForDrag("LeftButton")
     b:SetMovable(true)
 
@@ -273,29 +325,16 @@ local function CreateMinimapButton()
     overlay:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
     overlay:SetPoint("TOPLEFT")
 
-    b:SetScript("OnClick", function(self, button)
+    b:SetScript("OnClick", function(_, button)
         if not ns.ProfEnabled() then return end
-        local shift = IsShiftKeyDown and IsShiftKeyDown()
-        if button == "RightButton" then
-            if shift then
-                -- Shift+ПКМ — реролл ключей «Нужно / Не нужно» (дневное сохранение)
-                if ns.KeyReroll and ns.KeyReroll.ToggleWindow then ns.KeyReroll.ToggleWindow() end
-            elseif ns.Knowledge and ns.Knowledge.Toggle then
-                -- ПКМ — окно знаний и зарядов
-                ns.Knowledge:Toggle()
-            end
-        else
-            if IsAltKeyDown and IsAltKeyDown() then
-                -- Alt+ЛКМ — тестовое окно (панель тестов /rstest)
-                if ns.Tester and ns.Tester.Toggle then ns.Tester.Toggle() end
-            elseif shift then
-                -- Shift+ЛКМ — окно опроса ключей
-                if ns.KeystonePoll and ns.KeystonePoll.Show then ns.KeystonePoll.Show() end
-            elseif SlashCmdList and SlashCmdList.RAINONUI then
-                -- ЛКМ — главное меню настроек аддона (/rs)
-                SlashCmdList.RAINONUI("")
-            end
+        local gesture = button
+        if IsAltKeyDown() and (button == "LeftButton" or button == "RightButton") then
+            gesture = "Alt-" .. button
+        elseif IsShiftKeyDown() and (button == "LeftButton" or button == "RightButton") then
+            gesture = "Shift-" .. button
         end
+        local action = minimapActions[ns.GetMinimapBinding(gesture)]
+        if action then action.run() end
     end)
     b:SetScript("OnDragStart", function()
         b:SetScript("OnUpdate", function()
@@ -321,11 +360,10 @@ local function CreateMinimapButton()
         local function Row(key, desc)
             GameTooltip:AddLine(ns.C(LOGO_HEX, key) .. " — " .. desc, 1, 1, 1)
         end
-        Row("ЛКМ", "меню настроек аддона.")
-        Row("ПКМ", "окно знаний и зарядов.")
-        Row("Shift + ЛКМ", "опрос ключей.")
-        Row("Shift + ПКМ", "реролл ключей «Нужно / Не нужно».")
-        Row("Alt + ЛКМ", "тестовое окно.")
+        for _, gesture in ipairs(ns.MinimapGestures) do
+            local action = minimapActions[ns.GetMinimapBinding(gesture.key)]
+            if action then Row(gesture.text, action.text) end
+        end
         Row("Удерживайте ЛКМ", "двигать кнопку.")
         GameTooltip:Show()
     end)

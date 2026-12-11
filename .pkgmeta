@@ -25,6 +25,7 @@ ignore:
   - Архив
   - _to_delete
   - CharCheck.lua
+  - AuctionToken.lua
   - .claude
   - .codex
   - .agents

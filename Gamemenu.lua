@@ -4,9 +4,8 @@
 -- Пул кнопок игрового меню (GameMenuFrame.buttonPool) Blizzard раскладывает
 -- заново при каждом открытии через метод Layout. Мы вешаем хук на Layout,
 -- сдвигаем родные кнопки вниз и вставляем свою кнопку в самый верх, увеличив
--- высоту рамки. ReloadUI() — не защищённая функция, но саму раскладку в бою
--- не трогаем (перемещать чужие кнопки в бою рискованно), поэтому в бою просто
--- прячем свою кнопку.
+-- высоту рамки. Перезагрузку запускает защищённая кнопка с /reload.
+-- Кнопка находится на UIParent, чтобы само игровое меню не стало защищённым.
 -- =========================================================================
 local _, ns = ...
 
@@ -15,11 +14,10 @@ local function Enabled()
 end
 
 local reloadBtn
-local baseHeight
 
 local function Layout()
-    if not reloadBtn then return end
-    if not Enabled() or InCombatLockdown() then
+    if not reloadBtn or InCombatLockdown() then return end
+    if not Enabled() or not GameMenuFrame:IsShown() then
         reloadBtn:Hide()
         return
     end
@@ -41,36 +39,46 @@ local function Layout()
     -- Сдвигаем ВСЕ родные кнопки вниз, освобождая верхний слот
     for b in pool:EnumerateActive() do
         local p, rel, rp, x, y = b:GetPoint(1)
-        if p then
+        if p and (not rel or rel == GameMenuFrame) then
             b:ClearAllPoints()
             b:SetPoint(p, rel, rp, x, (y or 0) - extraH)
         end
     end
 
-    -- Наша кнопка встаёт на бывшее место самой верхней
-    reloadBtn:ClearAllPoints()
-    reloadBtn:SetPoint("BOTTOM", ref, "TOP", 0, 12)
-    reloadBtn:Show()
+    GameMenuFrame:SetHeight(GameMenuFrame:GetHeight() + extraH)
 
-    if not baseHeight then baseHeight = GameMenuFrame:GetHeight() end
-    GameMenuFrame:SetHeight(baseHeight + extraH)
+    -- Позиционируем относительно UIParent по месту первой кнопки меню.
+    reloadBtn:SetScale(ref:GetEffectiveScale() / UIParent:GetEffectiveScale())
+    reloadBtn:ClearAllPoints()
+    reloadBtn:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", ref:GetLeft(), ref:GetTop() + 12)
+    reloadBtn:SetAttribute("statehidden", nil)
+    reloadBtn:Show()
 end
 
 local function EnsureButton()
-    if reloadBtn or not GameMenuFrame then return end
+    if reloadBtn or InCombatLockdown() or not (GameMenuFrame and GameMenuFrame.Layout) then return end
     reloadBtn = CreateFrame("Button", "RainonUI_ReloadMenuButton",
-        GameMenuFrame, "MainMenuFrameButtonTemplate")
+        UIParent, "MainMenuFrameButtonTemplate,SecureActionButtonTemplate")
+    reloadBtn:SetFrameStrata("FULLSCREEN_DIALOG")
     reloadBtn:SetSize(200, 35)
     reloadBtn:SetText("Перезагрузить UI")
-    reloadBtn:SetScript("OnClick", function()
-        HideUIPanel(GameMenuFrame)
-        ReloadUI()
+    reloadBtn:SetAttribute("type", "macro")
+    reloadBtn:SetAttribute("macrotext", "/reload")
+    reloadBtn:RegisterForClicks("LeftButtonDown", "LeftButtonUp")
+    reloadBtn:Hide()
+    RegisterStateDriver(reloadBtn, "visibility", "[combat] hide")
+    GameMenuFrame:HookScript("OnHide", function()
+        if not InCombatLockdown() then reloadBtn:Hide() end
     end)
     hooksecurefunc(GameMenuFrame, "Layout", Layout)
 end
 
-if GameMenuFrame then
+local function RefreshAfterLoginOrCombat()
     EnsureButton()
-else
-    ns.RegisterEvent("PLAYER_LOGIN", EnsureButton)
+    if reloadBtn and GameMenuFrame:IsShown() and not InCombatLockdown() then
+        GameMenuFrame:Layout()
+    end
 end
+
+ns.RegisterEvent("PLAYER_LOGIN", RefreshAfterLoginOrCombat)
+ns.RegisterEvent("PLAYER_REGEN_ENABLED", RefreshAfterLoginOrCombat)

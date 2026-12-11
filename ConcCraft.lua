@@ -530,19 +530,18 @@ local function Craft(r)
     StartCraft(r, res)
 end
 
-local function MacroCraft(mode)
+local function MacroCraft(mode, actionButton)
     if not ns.ProfEnabled() then return end
     if InCombatLockdown() then return end
-    local page = ProfessionsFrame and ProfessionsFrame.CraftingPage
-    if not (page and page:IsVisible()) or (Professions and Professions.InLocalCraftingMode and not Professions.InLocalCraftingMode()) then
-        ns.Print("Сначала открой вкладку крафта нужной профессии.")
+    if not (ProfessionsFrame and ProfessionsFrame:IsShown()) or not Professions.InLocalCraftingMode() then
+        ns.Print("Сначала открой окно нужной профессии.")
         return
     end
     if GetTime() - lastMacroCraft < 0.5 or CraftInProgress() then return end
 
-    local _, gate = BuffState(Buffs and Buffs.CurrentProfession())
+    local _, gate, ready = BuffState(Buffs and Buffs.CurrentProfession())
     if gate then
-        ns.Print("Перед крафтом примени «" .. gate.title .. "».")
+        if actionButton and ready then Buffs.SetBagAction(actionButton, gate, ns.db.tools[gate.cfg], true) end
         return
     end
 
@@ -568,6 +567,26 @@ local function MacroCraft(mode)
     ns.Print(cooldowns and "Сейчас нет доступных отмеченных крафтов по зарядам."
         or "Сейчас нет доступных отмеченных крафтов за концентрацию.")
 end
+
+local function CreateCraftMacroButton(parent, name, mode)
+    local button = CreateFrame("Button", name, parent, "SecureActionButtonTemplate")
+    button:RegisterForClicks("LeftButtonDown", "LeftButtonUp")
+    button:SetAttribute("useOnKeyDown", false)
+    button:SetScript("PreClick", function(self, _, down)
+        if down or InCombatLockdown() then return end
+        self:SetAttribute("type", nil)
+        MacroCraft(mode, self)
+    end)
+    button:SetScript("PostClick", function(self)
+        if not InCombatLockdown() then self:SetAttribute("type", nil) end
+    end)
+end
+ns.RegisterEvent("PLAYER_LOGIN", function()
+    local holder = CreateFrame("Frame", nil, UIParent, "SecureHandlerStateTemplate")
+    RegisterStateDriver(holder, "visibility", "[combat] hide; show")
+    CreateCraftMacroButton(holder, "RainonUIConcentrationMacro", "concentration")
+    CreateCraftMacroButton(holder, "RainonUICooldownsMacro", "cooldowns")
+end)
 
 SLASH_RAINONUICRAFT1 = "/rscraft"
 SlashCmdList.RAINONUICRAFT = function(text)

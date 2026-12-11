@@ -83,7 +83,6 @@ local function DB()
     if s.minProfit == nil then s.minProfit = -(s.maxLoss or 0) end
     s.allowConc = nil                                      -- концентрация запрещена (старый ключ чистим)
     if s.remember == nil then s.remember = false end       -- запоминать мои ручные крафты
-    if s.skipStart == nil then s.skipStart = true end         -- сам брать заказ (кнопка «Начать»)
     if s.skipComplete == nil then s.skipComplete = true end   -- сам сдавать заказ (кнопка «Завершить»)
     if s.skipOwnReagent == nil then s.skipOwnReagent = true end -- подтверждать «свои реагенты»
     -- Сферы знаний в награде (02.11): учитывать ли и сколько золота стоит одна сфера.
@@ -585,7 +584,7 @@ local offset = 0
 local statusText = ""
 local profSession          -- текущий заход в профессию: { t, who, prof, ids = {[orderID]=true} }
 local lastScanAt = 0
-local autoChain = false   -- после первого «Дальше» очередь сама берёт/сдаёт заказы
+local autoChain = false   -- после первого «Дальше» очередь может автоматически сдавать заказы
 local fulfillSent = {}    -- [orderID] = true — «сдать» уже отправлено (защита от двойного)
 local pauseUntil = 0
 local PAUSE_AFTER_DONE = 2.5
@@ -1391,9 +1390,10 @@ local function NextAction()
         return "Подойдите к столу заказов", false
     end
     if not claimed then
+        if e.claiming and GetTime() - e.claiming < 3 then return "Беру заказ…", false end
         return "Взять: " .. e.name, true, function()
+            e.claiming = GetTime()
             C_CraftingOrders.ClaimOrder(e.orderID, prof)
-            e.claiming = true
         end
     end
     if not SameID(claimed.orderID, e.orderID) then
@@ -1927,16 +1927,15 @@ end
 
 local function UpdateButtons()
     if not win then return end
-    local text, enabled, action = NextAction()
+    local text, enabled = NextAction()
     if text ~= lastBtnText then
         lastBtnText, lastBtnAt = text, GetTime()
         Trace("btn", { text = text, on = enabled and true or false })
     elseif Watchdog(text) then
-        text, enabled, action = NextAction()
+        text, enabled = NextAction()
     end
     win.next:SetText(text)
     win.next:SetEnabled(enabled and true or false)
-    win.next.action = enabled and action or nil
     win.scan:SetEnabled(not scanning and not InCombatLockdown())
     for k, b in pairs(win.tabs) do
         if k == view then b:LockHighlight() else b:UnlockHighlight() end
@@ -2044,9 +2043,9 @@ local function BuildWindow()
         GameTooltip:AddLine("Создаёт или обновляет общие макросы:", 0.8, 0.8, 0.8, true)
         GameTooltip:AddLine("0.0_RainonUI — открыть сумку за заказы", 1, 1, 1)
         GameTooltip:AddLine("0.1_RainonUI — открыть букет трав", 1, 1, 1)
-        GameTooltip:AddLine("0.2_RainonUI — нажать «Дальше»", 1, 1, 1)
-        GameTooltip:AddLine("RS Concentration — крафт за концентрацию", 1, 1, 1)
-        GameTooltip:AddLine("RS Cooldown Crafts — крафт по зарядам", 1, 1, 1)
+        GameTooltip:AddLine("1_ЗАКАЗЫ — нажать «Дальше»", 1, 1, 1)
+        GameTooltip:AddLine("1_КОНЦЕНТРАЦИЯ — крафт за концентрацию", 1, 1, 1)
+        GameTooltip:AddLine("1_ЗАРЯДЫ — крафт по зарядам", 1, 1, 1)
         GameTooltip:AddLine("Рецепты для крафта выбираются галочками в окне «Крафт за концентрацию».", 0.8, 0.8, 0.8, true)
         GameTooltip:AddLine("Потом /macro → перетащи на панель.", 0.8, 0.8, 0.8, true)
         GameTooltip:Show()
@@ -2218,17 +2217,7 @@ local function BuildWindow()
         tick = 0
         UpdateButtons()
     end)
-    win.next:SetScript("OnClick", function(self)
-        local fn = self.action
-        if fn then
-            Trace("press", { text = self:GetText() })
-            autoChain = true
-            self.action = nil
-            self:SetEnabled(false)
-            fn()
-            C_Timer.After(0.3, function() Refresh() end)
-        end
-    end)
+    win.next:SetScript("OnClick", function() OQ.PressNext("button") end)
 
     -- Чёрный список: поле (ID / ссылка Shift+клик / перетащить предмет) + «Добавить»
     local function AddBlack(text)
@@ -2428,10 +2417,7 @@ local function HookProfessions()
         OQ.Hide()
     end)
 
-    -- (02.11) Окно заказа Blizzard, заказы покровителей: «Начать» и «Завершить» нажимаем сами,
-    -- вопрос «положить свои реагенты?» подтверждаем сами. Своя реализация (идея — No Mats No Make):
-    -- правила в одной таблице, одна проверка. Наша очередь («Дальше», клавиша, макрос) от этого
-    -- не зависит — она сама зовёт ClaimOrder/FulfillOrder. Включён No Mats No Make — молчим (не жмём дважды).
+    -- Приём заказа требует нажатия игрока. Автоматизируем только сдачу и подтверждение реагентов.
     local function AutoAllowed(key)
         if not (Enabled() and DB().settings[key]) then return false end
         if C_AddOns and C_AddOns.IsAddOnLoaded and C_AddOns.IsAddOnLoaded("PublicOrdersReagentsColumn") then return false end
@@ -2439,25 +2425,18 @@ local function HookProfessions()
         return page ~= nil and page.orderType == Enum.CraftingOrderType.Npc
     end
     local view = ProfessionsFrame.OrdersPage and ProfessionsFrame.OrdersPage.OrderView
-    local autoPress = {
-        { key = "skipStart",    button = view and view.OrderInfo and view.OrderInfo.StartOrderButton },
-        { key = "skipComplete", button = view and view.CompleteOrderButton, onlyOnce = true },
-    }
-    for _, rule in ipairs(autoPress) do
-        if rule.button then
-            rule.button:HookScript("OnShow", function(btn)
-                if not AutoAllowed(rule.key) then return end
-                if rule.onlyOnce then   -- «сдать» один раз на заказ (общая защита с нашей очередью)
-                    local claimed = C_CraftingOrders.GetClaimedOrder()
-                    local id = claimed and tostring(claimed.orderID)
-                    if id then
-                        if fulfillSent[id] then return end
-                        fulfillSent[id] = true
-                    end
-                end
-                btn:Click()
-            end)
-        end
+    local complete = view and view.CompleteOrderButton
+    if complete then
+        complete:HookScript("OnShow", function(btn)
+            if not AutoAllowed("skipComplete") then return end
+            local claimed = C_CraftingOrders.GetClaimedOrder()
+            local id = claimed and tostring(claimed.orderID)
+            if id then
+                if fulfillSent[id] then return end
+                fulfillSent[id] = true
+            end
+            btn:Click()
+        end)
     end
     if StaticPopup_ShowCustomGenericConfirmation then
         hooksecurefunc("StaticPopup_ShowCustomGenericConfirmation", function(info)
@@ -3195,40 +3174,7 @@ end)
 ns.RegisterEvent("COMMODITY_PURCHASE_FAILED", function() pendingBuy = nil end)
 end
 
--- Макросы для панели команд: имена 0.0_/0.1_RainonUI — встают ПЕРЕД макросами паладина (1.x_RainonUI).
--- Иконка-заглушка «?» (134400). Общие макросы (лимит 120), как у паладина.
--- (02.11) Макросы больше НЕ нажимают наши кнопки (/click не открывал сумки) — сами /use.
--- Что открылось, аддон узнаёт сам: по блокировке предмета в сумке (ITEM_LOCK_CHANGED)
--- и запасным путём — по уменьшению числа сумок (см. «Ловим открытие» ниже).
-local BAG_MACROS = {
-    { name = "0.0_RainonUI", body = "/use item:246585" },                      -- Сумка (Оплата Консорциума)
-    { name = "0.1_RainonUI", body = "/use item:245650\n/use item:245651" },    -- Травы: сначала кач.1, потом кач.2
-    { name = "0.2_RainonUI", body = "/rsorders next" },                        -- (02.11) «Дальше» в очереди заказов
-    { name = "RS Concentration", body = "/rscraft concentration", concentration = true },
-    { name = "RS Cooldown Crafts", body = "/rscraft cooldowns", icon = 612962 },
-}
-function OQ.CreateBagMacros()
-    if InCombatLockdown() then ns.Print("нельзя создавать макросы в бою."); return end
-    local created, updated, failed = 0, 0, 0
-    for _, mac in ipairs(BAG_MACROS) do
-        local icon = mac.icon or 134400
-        if mac.concentration then
-            local currency = C_CurrencyInfo.GetCurrencyInfo(3161)
-            icon = currency and currency.iconFileID or "Interface\\Icons\\ui_concentration"
-        end
-        local idx = GetMacroIndexByName and GetMacroIndexByName(mac.name) or 0
-        if idx and idx > 0 then
-            if pcall(EditMacro, idx, mac.name, icon, mac.body) then updated = updated + 1 else failed = failed + 1 end
-        elseif ((GetNumMacros and GetNumMacros()) or 0) >= 120 then
-            failed = failed + 1
-        else
-            if pcall(CreateMacro, mac.name, icon, mac.body, false) then created = created + 1 else failed = failed + 1 end
-        end
-    end
-    ns.Print(("макросы: создано %d, обновлено %d%s. Готовые макросы в " ..
-        ns.C("FFFF00", "/macro") .. "."):format(created, updated,
-        failed > 0 and (", не удалось " .. failed .. " — нет места в общих макросах") or ""))
-end
+OQ.CreateBagMacros = ns.CreateProfessionMacros
 
 -- Средняя цена одной сумки по Auctionator (+ деньги). Валюта отдельно (не в золоте).
 -- (02.11) Цена ПОСЛЕДНЕГО открытия сумки: что выпало × текущие цены Auctionator (+ деньги).
@@ -3488,7 +3434,7 @@ local function BagCount(item)
 end
 
 -- Resolve the configured item again on click and target its exact bag slot.
-local function SetBagAction(button, def, item)
+local function SetBagAction(button, def, item, fromMacro)
     button:SetAttribute("type", nil)
     if not (def and item) then return end
     local lastBag = NUM_TOTAL_EQUIPPED_BAG_SLOTS or Enum.BagIndex.ReagentBag
@@ -3496,7 +3442,11 @@ local function SetBagAction(button, def, item)
         for slot = 1, C_Container.GetContainerNumSlots(bag) do
             if Num(C_Container.GetContainerItemID(bag, slot)) == item then
                 local location = bag .. " " .. slot
-                if def.enchOnly then
+                if def.enchOnly and fromMacro then
+                    C_TradeSkillUI.CraftRecipe(SHATTER_RECIPE)
+                    button:SetAttribute("item", location)
+                    button:SetAttribute("type", "item")
+                elseif def.enchOnly then
                     button:SetAttribute("macrotext", "/run C_TradeSkillUI.CraftRecipe(" .. SHATTER_RECIPE .. ")\n/use " .. location)
                     button:SetAttribute("type", "macro")
                 else
@@ -4077,8 +4027,15 @@ end
 -- (02.11) «Дальше» с клавиши или макроса — как «craftnext» у CraftSim: нажатие клавиши / макроса игра
 -- считает живым нажатием, поэтому взять / сделать / сдать разрешено. Клавиша — Настройки игры →
 -- Назначение клавиш → AddOns → RainonUI (Bindings.xml); макрос — /rsorders next или /click RainonUIOrderQueueNext.
-function OQ.PressNext()
-    if win and win:IsShown() and win.next and win.next:IsEnabled() and win.next.action then win.next:Click() end
+function OQ.PressNext(source)
+    if not (win and win:IsShown() and win.next and win.next:IsEnabled()) then return end
+    local text, enabled, action = NextAction()
+    if not (enabled and action) or text ~= win.next:GetText() then UpdateButtons(); return end
+    Trace("press", { text = text, source = source or "binding" })
+    autoChain = true
+    action()
+    win.next:SetEnabled(false)
+    C_Timer.After(0.3, function() Refresh() end)
 end
 RainonUI_OrderNext = OQ.PressNext
 BINDING_HEADER_RAINONUI = "RainonUI"
@@ -4086,7 +4043,7 @@ BINDING_NAME_RAINONUI_ORDER_NEXT = "Очередь заказов: «Дальш�
 
 SlashCmdList.RAINONORDERS = function(msg)
     msg = msg and msg:lower() or ""
-    if msg:find("next") then OQ.PressNext()
+    if msg:find("next") then OQ.PressNext("macro")
     elseif msg:find("diag") then OQ.Diag()
     elseif msg:find("check") then OQ.CheckReport()
     elseif msg:find("macro") then OQ.CreateBagMacros()
