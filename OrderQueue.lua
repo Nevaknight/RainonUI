@@ -539,8 +539,7 @@ local function MarkOf(recipeID)
 end
 
 -- Записать ваш ручной крафт (реагенты как вы их положили + концентрация).
-local function RememberManual(recipeID, reagents, concentrating, orderID)
-    local b = LearnRecipe(recipeID)
+local function ManualSettings(reagents, concentrating, orderID)
     local list = {}
     for _, r in ipairs(reagents or {}) do
         local id, cur, qty, slot = RInfo(r)
@@ -548,8 +547,12 @@ local function RememberManual(recipeID, reagents, concentrating, orderID)
             list[#list + 1] = { i = id, c = cur, q = qty, s = slot }
         end
     end
-    b.manual = { reagents = list, conc = concentrating and true or false, t = time(),
-                 order = orderID and true or false }
+    return { reagents = list, conc = concentrating and true or false, t = time(), order = orderID and true or false }
+end
+
+local function RememberManual(recipeID, settings)
+    local b = LearnRecipe(recipeID)
+    b.manual = settings
     b.crafted = (b.crafted or 0) + 1
 end
 
@@ -575,6 +578,7 @@ end
 -- -------------------------------------------------------------------------
 local entries  = {}       -- текущая очередь (по последнему «Обновить»)
 local scanning = false
+local scanLine           -- раздел профессии последнего полного ответа
 local scanProf           -- профессия последнего «Обновить» (для сверки заказов)
 local current             -- идущий крафт: { e=entry|nil, log=строка журнала, before={[id]=n} }
 local ourCraft = false    -- CraftRecipe зовём мы (не путать с ручным крафтом)
@@ -583,7 +587,6 @@ local view = "queue"      -- queue | recipes | log
 local offset = 0
 local statusText = ""
 local profSession          -- текущий заход в профессию: { t, who, prof, ids = {[orderID]=true} }
-local lastScanAt = 0
 local autoChain = false   -- после первого «Дальше» очередь может автоматически сдавать заказы
 local fulfillSent = {}    -- [orderID] = true — «сдать» уже отправлено (защита от двойного)
 local pauseUntil = 0
@@ -599,10 +602,10 @@ local function Status(t) statusText = t or ""; if win and win.status then win.st
 local function Profession()
     if C_TradeSkillUI and C_TradeSkillUI.GetChildProfessionInfo then
         local child = C_TradeSkillUI.GetChildProfessionInfo()
-        if child and child.profession then return child.profession end
+        if child and child.profession then return child.profession, child.professionID end
     end
     if ProfessionsFrame and ProfessionsFrame.professionInfo then
-        return ProfessionsFrame.professionInfo.profession
+        return ProfessionsFrame.professionInfo.profession, ProfessionsFrame.professionInfo.professionID
     end
 end
 
@@ -807,11 +810,7 @@ end
 local function Evaluate(order, prof, noCount)
     local recipeID = order.spellID
     local info = C_TradeSkillUI.GetRecipeInfo(recipeID)
-    local b = LearnRecipe(recipeID, prof)
-    if not noCount then
-        b.seen = (b.seen or 0) + 1
-        b.lastSeen = time()
-    end
+    local b = noCount and LearnRecipe(recipeID, prof) or DB().recipes[recipeID] or {}
 
     local e = {
         orderID = order.orderID, recipeID = recipeID, prof = prof, state = "wait",
@@ -836,8 +835,7 @@ local function Evaluate(order, prof, noCount)
         local okN, nmP = pcall(NmnmProfit, order, okS and sch or nil)
         e.nmnm = okN and nmP or nil
         ApplyRule(e)
-        if not noCount then pcall(Observe, order, e) end
-        return e
+        return e, true
     end
     do
         local okS, sch = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
@@ -916,8 +914,7 @@ local function Evaluate(order, prof, noCount)
     e.profitBase = e.reward + e.rewardItems - e.ourCost   -- без сфер
     ApplyKP(e)                                             -- + сферы, если учитываем
     ApplyRule(e)
-    if not noCount then pcall(Observe, order, e) end
-    return e
+    return e, true
 end
 
 local function SortEntries()
@@ -932,33 +929,214 @@ local function SortEntries()
     end)
 end
 
-local function BuildEntries(orders, prof)
-    local old = {}
-    for _, e in ipairs(entries) do old[tostring(e.orderID)] = e end
-    local present = {}
-    for _, o in ipairs(orders) do present[tostring(o.orderID)] = true end
-    -- Заказы, которые пропали из списка, не взяв их, — «ушли» (для анализа выбора).
-    for k, e in pairs(old) do
-        if not present[k] and e.state == "wait" then
-            local o = SeenOf(k)
-            if o and not o.done and not o.crafted then o.gone = o.gone or time() end
-        end
+-- Одна операция на открытие профессии. Ответы предыдущего окна не трогают новое.
+local jobs = { epoch = 0, timers = {} }
+function jobs.patron()
+    local frame = ProfessionsFrame
+    local function visible(page)
+        return page and page:IsVisible() and page.orderType == Enum.CraftingOrderType.Npc
     end
-    entries = {}
+    return not not (frame and (visible(frame.OrdersPage) or visible(frame.OrdersPageOffline)))
+end
+function jobs.tab()
+    local frame = ProfessionsFrame
+    local page = frame and frame.OrdersPage
+    if page and page:IsVisible() then return page.orderType end
+    local offline = frame and frame.OrdersPageOffline
+    if offline and offline:IsVisible() then return offline.orderType end
+end
+function jobs.sameContext(op)
+    local prof, line = Profession()
+    return op.epoch == jobs.epoch and op.prof == prof and op.line == line and op.tab == jobs.tab()
+end
+function jobs.wanted(kind)
+    if not (ProfessionsFrame and ProfessionsFrame:IsShown()) or InCombatLockdown() then return false end
+    if C_TradeSkillUI and ((C_TradeSkillUI.IsTradeSkillLinked and C_TradeSkillUI.IsTradeSkillLinked())
+        or (C_TradeSkillUI.IsTradeSkillGuild and C_TradeSkillUI.IsTradeSkillGuild())) then return false end
+    if kind == "cached" then return true end -- согласованные замеры готового списка
+    if not (win and win:IsShown()) then return false end
+    if kind == "manual" or OQ.manualOpen then return true end
+    return Enabled() and jobs.patron() and ns.db.features.oqAutoOpen ~= false
+end
+function jobs.finish()
+    local op = jobs.current
+    if op and op.timer then op.timer:Cancel() end
+    jobs.current, scanning = nil, false
+end
+function jobs.cancel()
+    jobs.ready, jobs.page, jobs.incomplete, autoChain = nil, nil, nil, false
+    jobs.removed = nil
+    jobs.epoch = jobs.epoch + 1
+    for k, timer in pairs(jobs.timers) do timer:Cancel(); jobs.timers[k] = nil end
+    if jobs.current then
+        jobs.finish()
+        Status("")
+        if win and win:IsShown() then win.scan:SetEnabled(not InCombatLockdown()) end
+    end
+end
+function jobs.valid(op)
+    if jobs.current ~= op then return false end
+    if jobs.wanted(op.kind) and jobs.sameContext(op) then return true end
+    jobs.finish()
+    Status("")
+    if win and win:IsShown() then win.scan:SetEnabled(not InCombatLockdown()) end
+    return false
+end
+function jobs.begin(kind,prof)
+    local _, line = Profession()
+    local op = {kind=kind, prof=prof, line=line, tab=jobs.tab(), epoch=jobs.epoch}
+    jobs.ready, jobs.page, jobs.incomplete = nil, nil, nil
+    jobs.current, scanning = op, kind ~= "sync"
+    return op
+end
+function jobs.later(key, delay, fn)
+    if jobs.timers[key] then return end
+    local epoch = jobs.epoch
+    local syncList = key == "sync" and jobs.ready
+    local prof, line = Profession()
+    jobs.timers[key] = C_Timer.NewTimer(delay, function()
+        jobs.timers[key] = nil
+        if syncList and syncList ~= jobs.ready then return end
+        local currentProf, currentLine = Profession()
+        if jobs.epoch == epoch and (not prof or (currentProf == prof and currentLine == line)) then fn() end
+    end)
+end
+
+-- Старые строки нужны для учёта взятого заказа. Использовать их для действий
+-- можно только после полного ответа в этом окне и для этой профессии.
+function jobs.active()
+    local ready = jobs.ready
+    if not ready then return false end
+    if not jobs.sameContext(ready) then
+        jobs.cancel()
+        return false
+    end
+    return jobs.wanted("cached")
+end
+function jobs.missing()
+    jobs.incomplete = jobs.current or jobs.page or jobs.ready
+    jobs.finish()
+    jobs.ready, jobs.page = nil, nil
+    Status("Список заказов недоступен. Нажмите «Обновить».")
+    Refresh()
+end
+function jobs.matches(order, prof, d, claimed)
+    local seen = d.seen
+    local rec = seen and seen[tostring(order.orderID)]
+    local known = order.profession or (rec and rec.prof)
+    if known then return known == prof end
+    if not claimed then return true end
+    local recipe = order.spellID and d.recipes[order.spellID]
+    return not recipe or not recipe.prof or recipe.prof == prof
+end
+-- В 12.1.7 страница повторно использует lastRequest для сортировки и следующих страниц.
+-- Фильтры запоминаем при отправке. В ответе есть только тип, группы, продолжение,
+-- смещение и признак сортировки. Последний на полноту не влияет.
+function jobs.unfiltered()
+    if not (Professions and Professions.IsUsingDefaultFilters and C_TradeSkillUI.GetRecipeItemNameFilter) then return false end
+    local ok, defaults = pcall(Professions.IsUsingDefaultFilters, true)
+    local text = C_TradeSkillUI.GetRecipeItemNameFilter()
+    return ok and defaults and text == ""
+end
+function jobs.fullSearch(request, prof)
+    return request.forCrafter and request.profession == prof and request.orderType == Enum.CraftingOrderType.Npc
+        and request.offset == 0 and request.selectedSkillLineAbility == nil
+        and request.searchFavorites == false and jobs.unfiltered()
+end
+function jobs.complete(fullSearch, orderType, buckets, more, start)
+    return fullSearch and orderType == Enum.CraftingOrderType.Npc and buckets == false
+        and more == false and start == 0 and jobs.unfiltered()
+end
+function jobs.orders(prof, source, presenceOnly)
+    if type(source) ~= "table" then return end
+    local orders, present, d = {}, {}, DB()
+    for _, o in ipairs(source) do
+        if type(o) ~= "table" or o.orderType ~= Enum.CraftingOrderType.Npc or not o.orderID
+            or not jobs.matches(o,prof,d) or present[tostring(o.orderID)] then return end
+        if not presenceOnly then orders[#orders+1] = o end
+        present[tostring(o.orderID)] = true
+    end
+    local cl = C_CraftingOrders.GetClaimedOrder()
+    if cl and cl.orderType == Enum.CraftingOrderType.Npc and jobs.matches(cl,prof,d,true)
+        and not present[tostring(cl.orderID)] then
+        if not presenceOnly then table.insert(orders,1,cl) end
+        present[tostring(cl.orderID)] = true
+    end
+    return orders, present, cl and tostring(cl.orderID)
+end
+
+local function BuildEntries(orders, prof, present, claimedID)
+    local op, built = jobs.current, {}
+    local old = {}
+    if scanProf == prof and scanLine == op.line then
+        for _, e in ipairs(entries) do old[tostring(e.orderID)] = e end
+    end
+    if jobs.held and jobs.held.prof == prof then old[tostring(jobs.held.orderID)] = jobs.held end
+    op.progress = GetTime()
     local i = 0
     local function nextOne()
+        if not jobs.valid(op) then return end
         i = i + 1
         local order = orders[i]
         if not order then
-            scanning = false
-            lastScanAt = GetTime()
-            if profSession then
-                for _, e in ipairs(entries) do profSession.ids[tostring(e.orderID)] = true end
-                profSession.prof = profSession.prof or prof
+            -- До этого места отмена не меняет журнал и счётчики рецептов.
+            local cl = C_CraftingOrders.GetClaimedOrder()
+            if claimedID ~= (cl and tostring(cl.orderID)) then
+                -- Пока шёл расчёт, заказ взяли или сняли. Снимок больше не согласован.
+                jobs.missing()
+                OQ.OnClaimed()
+                return
             end
-            SortEntries()
+            jobs.held = cl and FindEntry(cl.orderID) or nil
+            for k, e in pairs(old) do
+                if op.complete and not present[k] and e.state == "wait" and not (cl and SameID(cl.orderID,e.orderID)) then
+                    local o = SeenOf(k)
+                    if o and o.prof == prof and not (o.done or o.crafted or o.claimed) then
+                        o.gone = o.gone or time()
+                    end
+                end
+            end
             local okN = 0
-            for _, e in ipairs(entries) do if e.ok then okN = okN + 1 end end
+            for idx, e in ipairs(built) do
+                local key = tostring(e.orderID)
+                if profSession then profSession.ids[key] = true end
+                local was = old[key]
+                if SameID(jobs.lastDone,e.orderID) then
+                    -- Сдача подтверждена после получения списка, до конца расчёта.
+                    e.state, e.ok, e.observe = "done", false, nil
+                elseif was and cl and SameID(cl.orderID,e.orderID) then
+                    e.crafted, e.fulfilling, e.crafting = was.crafted, was.fulfilling, was.crafting
+                    e.snap, e.rsnap, e.live = was.snap, was.rsnap, was.live
+                    if op.complete and current and current.e == was then current.e = e end
+                    if was.state ~= "wait" then e.state = was.state end
+                elseif op.complete and was and (was.state ~= "wait" or was.crafted or was.fulfilling) then
+                    fulfillSent[key] = nil
+                    Trace("revive", { oid = key, name = e.name, was = was.state,
+                        crafted = was.crafted, fulfilling = was.fulfilling })
+                end
+                if e.ok then okN = okN + 1 end
+                if e.state ~= "done" and e.recipeID and e.order then
+                    local b = Brain(e.recipeID)
+                    b.name, b.icon, b.prof = e.name or b.name, e.icon or b.icon, prof
+                    b.seen, b.lastSeen = (b.seen or 0) + 1, time()
+                end
+                if e.observe then
+                    pcall(Observe, orders[idx], e)
+                    e.observe = nil
+                end
+            end
+            -- Частичная выдача годится для замеров видимых заказов. Последний полный
+            -- список сохраняем для сверки, но действия по нему уже закрыты.
+            if profSession then profSession.prof = profSession.prof or prof end
+            if not op.complete then
+                jobs.missing()
+                if cl then OQ.OnClaimed() end
+                return
+            end
+            entries, scanProf, scanLine, jobs.ready = built, prof, op.line, op
+            jobs.finish()
+            if cl and not (win and win:IsShown()) then OQ.OnClaimed() end
+            SortEntries()
             Trace("scan", { prof = prof, n = #entries, ok = okN })
             Status(("Заказов: %d · к работе: %d"):format(#entries, okN)
                 .. (HasPrices() and "" or " · цен нет (Auctionator выключен)"))
@@ -966,29 +1144,15 @@ local function BuildEntries(orders, prof)
             return
         end
         Status(("Считаю %d из %d…"):format(i, #orders))
-        local ok, e = pcall(Evaluate, order, prof)
-        if ok and e then
-            local was = old[tostring(order.orderID)]
-            local cl = C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
-            local isClaimed = cl and SameID(cl.orderID, order.orderID)
-            if was and isClaimed then
-                -- взятый сейчас заказ: помним, что уже сделали/сдаём
-                e.crafted, e.fulfilling = was.crafted, was.fulfilling
-                if was.state ~= "wait" then e.state = was.state end
-            elseif was and (was.state ~= "wait" or was.crafted or was.fulfilling) then
-                -- (02.11) игра снова показывает заказ в списке → он НЕ сдан: возвращаем в работу.
-                -- Раньше старое «сдан» переносилось, и после «Обновить» заказ пропадал из очереди.
-                fulfillSent[tostring(order.orderID)] = nil
-                Trace("revive", { oid = tostring(order.orderID), name = e.name, was = was.state,
-                    crafted = was.crafted, fulfilling = was.fulfilling })
-            end
-        end
+        op.progress = GetTime()
+        local ok, e, observe = pcall(Evaluate, order, prof)
+        if ok and e then e.observe = observe end
         if not ok then
             e = { orderID = order.orderID, recipeID = order.spellID, prof = prof, state = "wait",
                   minQ = 0, name = "Рецепт " .. tostring(order.spellID), fatal = "Ошибка расчёта: " .. tostring(e) }
             ApplyRule(e)
         end
-        entries[#entries + 1] = e
+        built[#built + 1] = e
         C_Timer.After(0, nextOne)   -- по одному за кадр, чтобы не подвисало
     end
     nextOne()
@@ -1005,47 +1169,63 @@ end
 
 -- Запрос заказов (с повтором, если игра просит «не так часто»).
 local function RequestOrders(request, onResult, tries)
-    request.callback = C_FunctionContainers.CreateCallback(function(result)
+    local op = jobs.current
+    if not jobs.valid(op) then return end
+    local answered = false
+    local fullSearch = jobs.fullSearch(request, op.prof)
+    local function receive(result, orderType, buckets, more, start)
+        if answered or not jobs.valid(op) then return end
+        answered = true
+        if op.timer then op.timer:Cancel(); op.timer = nil end
         local R = Enum.CraftingOrderResult or {}
         if (result == R.ThrottleViolation or result == R.Timeout) and tries > 0 then
-            C_Timer.After(1.5, function() RequestOrders(request, onResult, tries - 1) end)
+            op.timer = C_Timer.NewTimer(1.5, function()
+                op.timer = nil
+                if jobs.valid(op) then RequestOrders(request, onResult, tries - 1) end
+            end)
             return
         end
+        if result == R.Ok then
+            if orderType ~= request.orderType or buckets ~= false or type(more) ~= "boolean"
+                or start ~= request.offset then jobs.missing(); return end
+            op.complete = jobs.complete(fullSearch, orderType, buckets, more, start)
+            if op.kind == "sync" and not op.complete then jobs.missing(); return end
+        end
         onResult(result)
-    end)
-    local ok = pcall(C_CraftingOrders.RequestCrafterOrders, request)
-    if not ok then onResult(-1) end
+    end
+    request.callback = C_FunctionContainers.CreateCallback(receive)
+    op.timer = C_Timer.NewTimer(15, function() receive(-1) end)
+    if not pcall(C_CraftingOrders.RequestCrafterOrders, request) then receive(-1) end
 end
 
--- Заказы уже загружены игрой (вкладка «Patron» сама их запрашивает) — берём готовые,
--- без своего запроса. Как CraftSim: обновляемся сразу при открытии вкладки.
+-- Снимаем список прямо в обработчике: следующий ответ меняет GetCrafterOrders().
+function jobs.readOrders(prof, complete)
+    local orders, present, claimedID = jobs.orders(prof,C_CraftingOrders.GetCrafterOrders())
+    if not orders or (not complete and #orders == 0) then jobs.missing(); return end
+    jobs.current.complete = complete
+    BuildEntries(orders, prof, present, claimedID)
+end
+
+-- Без параметров ответа содержимое кэша не доказывает полноту списка.
 function OQ.ScanCached()
-    if scanning or InCombatLockdown() then return end
+    if jobs.current or jobs.page or not jobs.wanted("cached") then return end
     local prof = Profession()
     if not prof then return end
-    local orders, seen = {}, {}
-    for _, o in ipairs(C_CraftingOrders.GetCrafterOrders() or {}) do
-        if o.orderType == Enum.CraftingOrderType.Npc then
-            orders[#orders + 1] = o; seen[tostring(o.orderID)] = true
-        end
-    end
-    local claimed = C_CraftingOrders.GetClaimedOrder()
-    if claimed and claimed.orderType == Enum.CraftingOrderType.Npc and not seen[tostring(claimed.orderID)] then
-        table.insert(orders, 1, claimed)
-    end
-    if #orders == 0 then return end
-    scanning = true
-    scanProf = prof
-    BuildEntries(orders, prof)
+    jobs.begin("cached",prof)
+    jobs.readOrders(prof,false)
 end
 
 function OQ.Scan(quiet)
-    if scanning then return end
-    if InCombatLockdown() then return end
+    local kind = quiet and "auto" or "manual"
+    if jobs.current or not jobs.wanted(kind) then return end
+    -- Таймеры открытия не должны повторять уже полученную частичную выдачу.
+    if quiet and (jobs.page or (jobs.incomplete and jobs.sameContext(jobs.incomplete))) then return end
     local prof = Profession()
     if not prof then if not quiet then ns.Print("Очередь заказов: откройте окно профессии.") end; return end
-    scanning = true
-    scanProf = prof
+    for _, key in ipairs({ "open", "tab" }) do
+        if jobs.timers[key] then jobs.timers[key]:Cancel(); jobs.timers[key] = nil end
+    end
+    jobs.begin(kind,prof)
     offset = 0
     Status("Ищу заказы покровителей…")
     Refresh()
@@ -1062,22 +1242,12 @@ function OQ.Scan(quiet)
     }
     RequestOrders(request, function(result)
         if result ~= Enum.CraftingOrderResult.Ok then
-            scanning = false
+            jobs.finish()
             Status("Заказы не загрузились (код " .. tostring(result) .. "). Подойдите к столу заказов и повторите.")
             Refresh()
             return
         end
-        local orders, seen = {}, {}
-        for _, o in ipairs(C_CraftingOrders.GetCrafterOrders() or {}) do
-            if o.orderType == Enum.CraftingOrderType.Npc then
-                orders[#orders + 1] = o; seen[tostring(o.orderID)] = true
-            end
-        end
-        local claimed = C_CraftingOrders.GetClaimedOrder()
-        if claimed and claimed.orderType == Enum.CraftingOrderType.Npc and not seen[tostring(claimed.orderID)] then
-            table.insert(orders, 1, claimed)
-        end
-        BuildEntries(orders, prof)
+        jobs.readOrders(prof,jobs.current.complete)
     end, 3)
 end
 
@@ -1118,6 +1288,19 @@ local function RewardSnapshot(e)
         elseif rw.currency then snap.cur[rw.currency] = CurrencyQty(rw.currency) end
     end
     return snap
+end
+
+-- Все пути сдачи используют один снимок. Список может опустеть раньше ответа.
+local function BeginFulfillment(orderID, e)
+    local key = tostring(orderID)
+    if fulfillSent[key] or SameID(jobs.lastDone, orderID) then return false end
+    if e then
+        e.rsnap = RewardSnapshot(e)
+        e.fulfilling = true
+        jobs.submitting = e
+    end
+    fulfillSent[key] = true
+    return true
 end
 
 local BAG_ICON
@@ -1171,7 +1354,7 @@ local function CloseCraft()
         en.consumed, en.realSpent, en.realNoPrice = consumed, spent, miss
     end
 
-    local flags = {}
+    local flags = en.flags or {}
     if not c.noSnap and en.ourCost and spent > en.ourCost * 1.1 + GOLD then
         flags[#flags + 1] = "потрачено больше плана"
     end
@@ -1201,10 +1384,6 @@ end
 local function StartCraftLog(e, kind, recipeID, name, plan, extra)
     local en = NewLogEntry(kind, recipeID, name)
     for k, v in pairs(extra or {}) do en[k] = v end
-    if en.orderID then
-        local o = SeenOf(en.orderID)
-        if o then o.crafted = o.crafted or time(); o.craftKind = kind end
-    end
     en.reagents = plan
     en.av = 2
     -- (02.11) подробно: цены реагентов в момент крафта, деньги, точное время
@@ -1220,6 +1399,19 @@ local function StartCraftLog(e, kind, recipeID, name, plan, extra)
     -- Страховка: если результат не пришёл (прервали) — закрываем через 20с.
     local mine = current
     C_Timer.After(20, function() if current == mine then CloseCraft() end end)
+end
+
+-- Старт крафта создаёт попытку. В историю заказов попадает только результат.
+local function ConfirmCraft()
+    if not current or not current.e or current.confirmed then return end
+    current.confirmed = true
+    current.e.crafted, current.e.crafting = true, false
+    if current.manual then RememberManual(current.log.recipeID, current.manual) end
+    local o = SeenOf(current.log.orderID)
+    if o then
+        o.crafted = o.crafted or time()
+        o.craftKind = current.log.kind
+    end
 end
 
 -- Сделать текущий заказ (по нажатию «Дальше»).
@@ -1251,7 +1443,7 @@ local function OnManualCraft(recipeID, amount, reagents, _, orderID, concentrati
     local e = orderID and not IsSecret(orderID) and FindEntry(orderID)
     -- (02.11) ⚠ КОРЕНЬ «зависаний»: крафт без предмета (Раскалывание сущности — это бафф) не присылает
     -- «результат крафта», наш журнал держал «идёт крафт», и очередь показывала «Делаю…» до сторожа (10 с).
-    -- Пойман по следу: Zulrain 15:33 и Nevaknight 15:41 — кнопка раскалывания, сразу за ней «Взять».
+
     -- Крафты, у которых в схеме нет предмета на выходе, не пишем и не запоминаем.
     if not e then
         local okS, sch = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
@@ -1259,7 +1451,8 @@ local function OnManualCraft(recipeID, amount, reagents, _, orderID, concentrati
         if not out or out == 0 then return end
     end
     local remember = ns.ProfEnabled() and DB().settings.remember
-    if remember then RememberManual(recipeID, reagents, concentrating, orderID) end
+    local settings = remember and ManualSettings(reagents, concentrating, orderID)
+    if settings and not e then RememberManual(recipeID, settings) end
     if not (remember or e) or current then return end
     local sup = e and e.supplied or {}
     local plan, sum, noPrice = {}, 0, 0
@@ -1283,13 +1476,15 @@ local function OnManualCraft(recipeID, amount, reagents, _, orderID, concentrati
         ourCost = sum, noPrice = noPrice, amount = amount,
     }
     if e then
-        e.crafted = true
+        e.crafting = true
         extra.minQ, extra.expQ = e.minQ, e.expQ
         extra.reward, extra.rewardItems = e.reward, e.rewardItems
         extra.profit = (e.reward or 0) + (e.rewardItems or 0) - sum
         extra.rule = e.rule
     end
     StartCraftLog(e or nil, "manual", recipeID, b.name or (e and e.name), plan, extra)
+    -- Отменённая попытка заказа не должна заменять сохранённые реагенты рецепта.
+    if e then current.manual = settings end
     if Refresh then Refresh() end
 end
 
@@ -1298,12 +1493,11 @@ end
 -- -------------------------------------------------------------------------
 FindEntry = function(orderID)
     for _, e in ipairs(entries) do if SameID(e.orderID, orderID) then return e end end
+    if jobs.held and SameID(jobs.held.orderID,orderID) then return jobs.held end
 end
 
+-- Только успешный ответ игры подтверждает сдачу, в том числе после удаления строки.
 local function MarkDone(e)
-    if not e or e.state ~= "wait" then return end
-    local o = SeenOf(e.orderID)
-    if o then o.done = o.done or time() end
     e.state = "done"
     e.fulfilling = false
     local log = DB().log
@@ -1313,29 +1507,30 @@ local function MarkDone(e)
 end
 
 local function CurrentEntry()
+    if not jobs.active() then return nil, nil, true end
     local claimed = C_CraftingOrders and C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
     if claimed then
         local e = FindEntry(claimed.orderID)
-        if e and e.state == "wait" then return e, claimed end
+        if e and e.prof == scanProf and e.state == "wait" then return e, claimed end
+        return nil, claimed
     end
     for _, e in ipairs(entries) do
-        if e.ok and e.state == "wait" then
-            -- Уже сдавали / сделали, а заказ больше не взят — значит, он закрыт.
-            if (e.fulfilling or fulfillSent[tostring(e.orderID)] or e.crafted) and not claimed then
-                MarkDone(e)
-            elseif e.canCraft ~= false then
-                return e, claimed
-            end
+        if e.ok and e.state == "wait" and not e.live and e.canCraft ~= false
+            and not e.crafted and not e.fulfilling and not fulfillSent[tostring(e.orderID)] then
+            return e, claimed
         end
     end
     return nil, claimed
 end
 
 -- Сверка со списком игры: заказы, которых больше нет, убираем (сданы/истекли).
-local syncing = false
 local function SyncPresence()
-    if syncing or scanning or not scanProf then return end
-    syncing = true
+    if not jobs.active() or not jobs.wanted("sync") then return end
+    local needed
+    for _, e in ipairs(entries) do if e.state == "wait" then needed = true; break end end
+    if not needed then return end
+    local op = jobs.begin("sync",scanProf)
+    Refresh()
     local request = {
         orderType = Enum.CraftingOrderType.Npc, searchFavorites = false, initialNonPublicSearch = false,
         primarySort = { sortType = Enum.CraftingOrderSortType.ItemName, reversed = false },
@@ -1343,15 +1538,14 @@ local function SyncPresence()
         forCrafter = true, offset = 0, profession = scanProf,
     }
     RequestOrders(request, function(result)
-        syncing = false
-        if result ~= Enum.CraftingOrderResult.Ok then return end
-        local present = {}
-        for _, o in ipairs(C_CraftingOrders.GetCrafterOrders() or {}) do present[tostring(o.orderID)] = true end
-        local claimed = C_CraftingOrders.GetClaimedOrder()
-        if claimed then present[tostring(claimed.orderID)] = true end
+        if result ~= Enum.CraftingOrderResult.Ok then jobs.missing(); return end
+        local _, present = jobs.orders(scanProf,C_CraftingOrders.GetCrafterOrders(),true)
+        if not present then jobs.missing(); return end
+        jobs.finish()
+        jobs.ready = op
         for _, e in ipairs(entries) do
             if e.state == "wait" and not present[tostring(e.orderID)] then
-                if e.crafted or e.fulfilling or fulfillSent[tostring(e.orderID)] then MarkDone(e) else e.state = "gone" end
+                e.state = "gone"
             end
         end
         if Refresh then Refresh() end
@@ -1360,16 +1554,12 @@ end
 
 -- Сам сдать сделанный заказ (как «Skip Complete Order»).
 local function AutoFulfill()
-    if not (autoChain and DB().settings.skipComplete) then return end
-    if InCombatLockdown() then return end
+    if not (autoChain and DB().settings.skipComplete and jobs.active()) then return end
     local claimed = C_CraftingOrders.GetClaimedOrder()
     if not (claimed and claimed.isFulfillable) then return end
     local e = FindEntry(claimed.orderID)
-    local key = tostring(claimed.orderID)
-    if not e or e.state ~= "wait" or fulfillSent[key] then return end
-    fulfillSent[key] = true
-    e.fulfilling = true
-    e.rsnap = RewardSnapshot(e)
+    if not e or e.prof ~= scanProf or e.state ~= "wait" then return end
+    if not BeginFulfillment(e.orderID, e) then return end
     Trace("fulfill_send", { oid = tostring(e.orderID), name = e.name, auto = true, reward = e.reward })
     C_CraftingOrders.FulfillOrder(claimed.orderID, "", e.prof)
 end
@@ -1377,21 +1567,24 @@ end
 -- Возвращает: текст, активна ли, действие.
 local function NextAction()
     if InCombatLockdown() then return "В бою", false end
-    if scanning then return "Считаю…", false end
+    if scanning or jobs.current then return "Считаю…", false end
     if GetTime() < pauseUntil then return "Подожди секунду…", false end
     if not (ProfessionsFrame and ProfessionsFrame:IsShown()) then return "Откройте окно профессии у стола заказов", false end
-    local e, claimed = CurrentEntry()
+    local e, claimed, stale = CurrentEntry()
+    if stale then return "Нажмите «Обновить»", false end
     if not e then
         if claimed then return "Взят чужой заказ — завершите его", false end
         return (#entries > 0) and "Нет подходящих заказов" or "Нажмите «Обновить»", false
     end
     local prof = e.prof
+    if prof ~= scanProf then return "Нажмите «Обновить»", false end
     if C_TradeSkillUI.IsNearProfessionSpellFocus and not C_TradeSkillUI.IsNearProfessionSpellFocus(prof) then
         return "Подойдите к столу заказов", false
     end
     if not claimed then
         if e.claiming and GetTime() - e.claiming < 3 then return "Беру заказ…", false end
         return "Взять: " .. e.name, true, function()
+            if not jobs.active() or e.prof ~= scanProf or C_CraftingOrders.GetClaimedOrder() then return end
             e.claiming = GetTime()
             C_CraftingOrders.ClaimOrder(e.orderID, prof)
         end
@@ -1405,9 +1598,7 @@ local function NextAction()
     if claimed.isFulfillable then
         if fulfillSent[tostring(e.orderID)] then return "Сдаю…", false end
         return "Сдать: " .. e.name, true, function()
-            e.fulfilling = true
-            fulfillSent[tostring(e.orderID)] = true
-            e.rsnap = RewardSnapshot(e)
+            if not BeginFulfillment(e.orderID, e) then return end
             Trace("fulfill_send", { oid = tostring(e.orderID), name = e.name, reward = e.reward })
             C_CraftingOrders.FulfillOrder(e.orderID, "", prof)
         end
@@ -1737,7 +1928,7 @@ local function FillRows()
     if not win then return end
     local items
     if view == "queue" then
-        items = entries
+        items = jobs.active() and entries or {}
     elseif view == "recipes" then
         items = {}
         for id, b in pairs(DB().recipes) do items[#items + 1] = { id = id, b = b } end
@@ -1908,6 +2099,11 @@ end
 local lastBtnText, lastBtnAt = nil, 0
 local STUCK = { ["Делаю…"] = true, ["Сдаю…"] = true, ["Считаю…"] = true }
 local function Watchdog(text)
+    -- Запрос и повторы имеют свой срок. Здесь следим только за остановкой расчёта.
+    if text == "Считаю…" then
+        local op = jobs.current
+        if op and (not op.progress or GetTime() - op.progress < 10) then return false end
+    end
     if not STUCK[text] or (GetTime() - lastBtnAt) < 10 then return false end
     local cl = C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
     Trace("watchdog", { text = text, oid = cl and tostring(cl.orderID), fulfillable = cl and cl.isFulfillable or nil,
@@ -1919,7 +2115,7 @@ local function Watchdog(text)
         if cl then fulfillSent[tostring(cl.orderID)] = nil end
         for _, e in ipairs(entries) do e.fulfilling = false end
     elseif text == "Считаю…" then
-        scanning = false
+        jobs.finish()
     end
     lastBtnAt = GetTime()
     return true
@@ -1936,7 +2132,7 @@ local function UpdateButtons()
     end
     win.next:SetText(text)
     win.next:SetEnabled(enabled and true or false)
-    win.scan:SetEnabled(not scanning and not InCombatLockdown())
+    win.scan:SetEnabled(not jobs.current and not InCombatLockdown())
     for k, b in pairs(win.tabs) do
         if k == view then b:LockHighlight() else b:UnlockHighlight() end
     end
@@ -1953,13 +2149,14 @@ end
 -- Взятый заказ пересчитываем по ЖИВЫМ данным (как CraftSim Craft: «prefer live claimed-order
 -- data») и делаем снимок сумок — чтобы у крафта в окне Blizzard был реальный расход.
 local function OnClaimed()
-    if scanning then return end
     local cl = C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
-    if not cl then return end
+    if not cl then jobs.held = nil; return end
+    jobs.removed = nil
     local o = SeenOf(cl.orderID)
     if o and not o.claimed then o.claimed = time() end
     local ce = FindEntry(cl.orderID)
-    if ce and ce.state == "wait" and not ce.live and not ce.crafting then
+    jobs.held = ce
+    if not scanning and ce and ce.prof == Profession() and ce.state == "wait" and not ce.live and not ce.crafting then
         local okE, ne = pcall(Evaluate, cl, ce.prof, true)
         if okE and ne then for k, v in pairs(ne) do ce[k] = v end end
         ce.live = true
@@ -1970,7 +2167,7 @@ OQ.OnClaimed = OnClaimed
 
 Refresh = function()
     if not win or not win:IsShown() then return end
-    if not scanning then
+    if jobs.ready then
         OnClaimed()
         for _, e in ipairs(entries) do if e.state == "wait" and e.plan then ApplyRule(e) end end
         AutoFulfill()
@@ -1984,6 +2181,9 @@ end
 local function BuildWindow()
     if win then return win end
     win = CreateFrame("Frame", "RainonUIOrderQueue", UIParent, "ButtonFrameTemplate")
+    win:HookScript("OnHide", function()
+        jobs.cancel()
+    end)
     win:SetSize(WIN_W, WIN_H)
     win:SetFrameStrata("HIGH")
     win:SetToplevel(true)
@@ -2327,6 +2527,7 @@ function OQ.Toggle()
 end
 
 function OQ.Refresh()
+    if OQ.RefreshWatcher then OQ.RefreshWatcher() end
     if not Enabled() then OQ.Hide(); return end
     if ProfessionsFrame and ProfessionsFrame:IsShown() then OQ.Show() end
 end
@@ -2338,27 +2539,66 @@ local function HookProfessions()
     -- Окно очереди живёт во вкладке «Patron» (заказы покровителей); там же прячем
     -- «Знания и заряды» и возвращаем его, когда уходим из вкладки.
     local inPatron, knowHidden, acc = false, false, 0
-    ns.RegisterMessage("RAINON_PROFESSIONS_TOGGLED", function()
-        inPatron, knowHidden = false, false
-    end)
     -- Вкладка «Patron»: обычная страница заказов Blizzard ИЛИ её копия от No Mats No Make
     -- (OrdersPageOffline — когда стол заказов далеко).
-    local function IsPatronTab()
-        for _, page in ipairs({ ProfessionsFrame.OrdersPage, ProfessionsFrame.OrdersPageOffline }) do
-            if page and page:IsVisible() and page.orderType == Enum.CraftingOrderType.Npc then return true end
-        end
-        return false
-    end
+    local IsPatronTab = jobs.patron
     -- Игра загрузила заказы покровителей → сразу пересчитываем очередь (без своего запроса).
     local page = ProfessionsFrame.OrdersPage
-    if page and page.OrderRequestCallback then
-        hooksecurefunc(page, "OrderRequestCallback", function(_, _, orderType)
-            if orderType == Enum.CraftingOrderType.Npc then   -- сбор данных — всегда, даже без окна
-                C_Timer.After(0.1, OQ.ScanCached)
+    if page then
+        local function leavePage(hidden)
+            local op = jobs.page or jobs.current or jobs.ready or jobs.incomplete
+            if op and (hidden or op.tab ~= jobs.tab()) then
+                jobs.cancel()
+                if win and win:IsShown() then Refresh() end
             end
+        end
+        page:HookScript("OnHide", function() leavePage(true) end)
+        if page.SetCraftingOrderType then
+            hooksecurefunc(page, "SetCraftingOrderType", function() leavePage(false) end)
+        end
+    end
+    if page and page.SendOrderRequest and page.OrderRequestCallback then
+        -- Blizzard отменяет предыдущий callback перед отправкой. Свой запрос
+        -- и запрос страницы вытесняют друг друга по отправке, а не по приходу.
+        hooksecurefunc(page, "SendOrderRequest", function(self, request)
+            if self ~= page or not page:IsVisible() or request.orderType ~= Enum.CraftingOrderType.Npc
+                or page.orderType ~= request.orderType or not jobs.wanted("cached") then return end
+            jobs.lastCallback = request.callback
+            local prof, line = Profession()
+            if not prof or request.profession ~= prof then return end
+            jobs.finish()
+            jobs.ready, jobs.incomplete = nil, nil
+            jobs.page = {prof=prof, line=line, tab=request.orderType, epoch=jobs.epoch,
+                callback=request.callback, start=request.offset, full=jobs.fullSearch(request,prof)}
+            Status("")
+            Refresh()
+        end)
+        hooksecurefunc(page, "OrderRequestCallback", function(self, result, orderType, buckets, more, start)
+            local sent = jobs.page
+            if self ~= page or orderType ~= Enum.CraftingOrderType.Npc then return end
+            local request = page.lastRequest
+            if not sent then
+                -- Известный повтор или отменённый запрос ничего не меняет.
+                -- Неизвестный ответ нельзя отнести к текущему окну.
+                if request and request.callback and request.callback == jobs.lastCallback then return end
+                if page:IsVisible() and page.orderType == orderType and (jobs.current or jobs.ready) then
+                    jobs.missing()
+                end
+                return
+            end
+            if not jobs.sameContext(sent) or not jobs.wanted("cached") or not page:IsVisible()
+                or page.orderType ~= orderType or not request or not sent.callback
+                or request.callback ~= sent.callback or request.profession ~= sent.prof
+                or request.orderType ~= orderType or sent.start ~= start or request.offset ~= start
+                or result ~= Enum.CraftingOrderResult.Ok or buckets ~= false or type(more) ~= "boolean" then
+                jobs.missing()
+                return
+            end
+            jobs.begin("cached",sent.prof)
+            local full = sent.full and not request.searchFavorites and not request.selectedSkillLineAbility
+            jobs.readOrders(sent.prof,jobs.complete(full,orderType,buckets,more,start))
         end)
     end
-
 
     local ov = page and page.OrderView
     if ov then
@@ -2368,18 +2608,33 @@ local function HookProfessions()
             local o = SeenOf(order.orderID)
             if o then o.viewed = (o.viewed or 0) + 1; o.viewedAt = o.viewedAt or time() end
         end
-        ov:HookScript("OnShow", function() C_Timer.After(0.1, MarkViewed) end)
-        if ov.SetOrder then hooksecurefunc(ov, "SetOrder", function() C_Timer.After(0.1, MarkViewed) end) end
+        local function ScheduleViewed()
+            if ov:IsShown() then jobs.later("viewed",0.1,function() if ov:IsShown() then MarkViewed() end end) end
+        end
+        ov:HookScript("OnShow", ScheduleViewed)
+        if ov.SetOrder then hooksecurefunc(ov, "SetOrder", ScheduleViewed) end
     end
     local watcher = CreateFrame("Frame", nil, ProfessionsFrame)
+    function OQ.RefreshWatcher()
+        local enabled = Enabled() and ns.db.features.oqAutoOpen ~= false
+        if enabled then
+            watcher:Show()
+        else
+            watcher:Hide()
+            if inPatron and not OQ.manualOpen then
+                OQ.Hide()
+                if knowHidden and ns.Knowledge and ProfessionsFrame:IsShown() then ns.Knowledge:Open() end
+            end
+            inPatron, knowHidden = false, false
+        end
+    end
+    ns.RegisterMessage("RAINON_PROFESSIONS_TOGGLED", OQ.RefreshWatcher)
+    OQ.RefreshWatcher()
     watcher:SetScript("OnUpdate", function(_, elapsed)
         acc = acc + elapsed
         if acc < 0.2 then return end
         acc = 0
-        -- (02.11) «Окна сами» — только при включённой очереди (галка «Очередь заказов (тест)» во вкладке
-        -- «Профессии»; по умолчанию выкл.) и включённой «Окна сами» (features.oqAutoOpen, по умолчанию вкл.)
-        local autoOn = Enabled() and not (ns.db and ns.db.features and ns.db.features.oqAutoOpen == false)
-        if not autoOn or InCombatLockdown() then return end
+        if InCombatLockdown() then return end
         local now = IsPatronTab()
         if now == inPatron then return end
         inPatron = now
@@ -2388,11 +2643,9 @@ local function HookProfessions()
             OQ.Show()
             if k and k:IsShown() then k:Hide(); knowHidden = true end
             -- сразу обновить очередь (если игра уже отдала список — берём его, иначе свой запрос)
-            C_Timer.After(0.3, function()
-                if not scanning then
-                    OQ.ScanCached()
-                    if not scanning and #entries == 0 then OQ.Scan() end
-                end
+            jobs.later("tab",0.3,function()
+                if jobs.current or not jobs.wanted("auto") then return end
+                if not jobs.active() then OQ.Scan(true) end
             end)
         else
             -- (02.11) ушёл с вкладки «Клиент» (например, на «Рецепты») — очередь закрываем всегда,
@@ -2412,6 +2665,7 @@ local function HookProfessions()
         end
     end)
     ProfessionsFrame:HookScript("OnHide", function()
+        jobs.cancel()
         inPatron, knowHidden = false, false
         OQ.manualOpen = false
         OQ.Hide()
@@ -2427,15 +2681,22 @@ local function HookProfessions()
     local view = ProfessionsFrame.OrdersPage and ProfessionsFrame.OrdersPage.OrderView
     local complete = view and view.CompleteOrderButton
     if complete then
+        local function PrepareButton(btn, automatic)
+            local order = view.order
+            if not order or IsSecret(order.orderID) or not order.orderID or order.orderType ~= Enum.CraftingOrderType.Npc
+                or fulfillSent[tostring(order.orderID)] or not btn:IsEnabled() then return false end
+            local e = FindEntry(order.orderID)
+            if not automatic and not e then return false end
+            local claimed = C_CraftingOrders.GetClaimedOrder()
+            if not claimed or IsSecret(claimed.orderID) or not SameID(order.orderID, claimed.orderID)
+                or not (order.isFulfillable or claimed.isFulfillable) then return false end
+            return BeginFulfillment(order.orderID, e)
+        end
+        -- Ручная сдача идёт через ту же кнопку. Повторный снимок при автоклике не нужен.
+        complete:HookScript("PreClick", function(btn) PrepareButton(btn, false) end)
         complete:HookScript("OnShow", function(btn)
             if not AutoAllowed("skipComplete") then return end
-            local claimed = C_CraftingOrders.GetClaimedOrder()
-            local id = claimed and tostring(claimed.orderID)
-            if id then
-                if fulfillSent[id] then return end
-                fulfillSent[id] = true
-            end
-            btn:Click()
+            if PrepareButton(btn, true) then btn:Click() end
         end)
     end
     if StaticPopup_ShowCustomGenericConfirmation then
@@ -2600,7 +2861,7 @@ end
 
 local refreshQueued = false
 local function SoftRefresh()
-    if refreshQueued then return end
+    if refreshQueued or not (win and win:IsShown()) then return end
     refreshQueued = true
     C_Timer.After(0.3, function() refreshQueued = false; if Refresh then Refresh() end end)
 end
@@ -2616,10 +2877,9 @@ ev:SetScript("OnEvent", function(_, event, ...)
             -- или вышел тот же предмет, что заказан. Раньше любой крафт (свой, на продажу) при
             -- взятом заказе помечал заказ сделанным → потом он считался сданным, хотя не был.
             if ce and type(data) == "table" then
-                local mine = current and current.e == ce
+                local mine = current and SameID(current.log.orderID, ce.orderID)
                 local sameItem = Num(cl.itemID) and Num(data.itemID) and Num(cl.itemID) == Num(data.itemID)
-                if mine or sameItem then ce.crafted = true; ce.crafting = false
-                else ce = nil end
+                if not mine and not sameItem then ce = nil end
             end
             -- Крафт в окне Blizzard, а перехват не сработал — всё равно пишем заказ в журнал.
             if not current and ce and type(data) == "table" then
@@ -2631,6 +2891,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
                 if ce.snap then current.before = ce.snap else current.noSnap = true end
             end
             if current and type(data) == "table" then
+                if ce and SameID(current.log.orderID, ce.orderID) then ConfirmCraft() end
                 local en = current.log
                 en.gotQ = Num(data.craftingQuality) or en.gotQ
                 en.concSpent = Num(data.concentrationSpent) or en.concSpent
@@ -2654,6 +2915,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
             local unit, _, spellID = ...
             local sid = Num(spellID)
             if unit == "player" and current and sid and sid == current.log.recipeID then
+                ConfirmCraft()
                 local mine = current
                 C_Timer.After(3, function()
                     if current == mine and not mine.log.resultItem then
@@ -2664,7 +2926,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
             end
         elseif event == "UNIT_SPELLCAST_INTERRUPTED" or event == "UNIT_SPELLCAST_FAILED" then
             local unit, _, spellID = ...
-            if unit == "player" and current and (GetTime() - (current.started or 0)) < 15 then
+            if unit == "player" and current and not current.confirmed and (GetTime() - (current.started or 0)) < 15 then
                 -- только наш рецепт (другие неудачные касты не трогаем)
                 local sid = Num(spellID)
                 if sid and current.log.recipeID and sid ~= current.log.recipeID then return end
@@ -2681,10 +2943,20 @@ ev:SetScript("OnEvent", function(_, event, ...)
             local result, orderID = ...
             -- «сдан» в сборе данных — даже если заказа нет в текущем списке очереди
             if result == Enum.CraftingOrderResult.Ok then
+                if SameID(jobs.lastDone,orderID) then return end
+                jobs.lastDone = orderID
+                if current and SameID(current.log.orderID, orderID) then ConfirmCraft() end
                 local so = SeenOf(orderID)
                 if so and not so.done then so.done = time() end
+            else
+                fulfillSent[tostring(orderID)] = nil
             end
             local e = FindEntry(orderID)
+            if jobs.submitting and SameID(jobs.submitting.orderID,orderID) then
+                e = e or jobs.submitting
+                e.rsnap = e.rsnap or jobs.submitting.rsnap
+                jobs.submitting = nil
+            end
             -- (02.11) проверка оплаты и наград: что реально пришло после сдачи (через 1,5с)
             do
                 local snap = e and e.rsnap
@@ -2729,8 +3001,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
                     pauseUntil = GetTime() + PAUSE_AFTER_DONE
                     C_Timer.After(PAUSE_AFTER_DONE + 0.1, function() if Refresh then Refresh() end end)
                     -- (02.11) очередь опустела → сами один раз жмём «Обновить» (проверка, что заказы не потерялись)
-                    C_Timer.After(3, function()
-                        if scanning or InCombatLockdown() or (GetTime() - autoScanAt) < 15 then return end
+                    if jobs.wanted("auto") then jobs.later("afterDone",3,function()
+                        if jobs.current or not jobs.wanted("auto") or (GetTime() - autoScanAt) < 15 then return end
                         local left = CurrentEntry()
                         local cl = C_CraftingOrders.GetClaimedOrder and C_CraftingOrders.GetClaimedOrder()
                         if not left and not cl and ProfessionsFrame and ProfessionsFrame:IsShown() then
@@ -2738,28 +3010,30 @@ ev:SetScript("OnEvent", function(_, event, ...)
                             Trace("autoscan", {})
                             OQ.Scan(true)
                         end
-                    end)
+                    end) end
                 else
-                    e.fulfilling = false
-                    fulfillSent[tostring(orderID)] = nil
+                    e.fulfilling, e.rsnap = false, nil
                     ns.Print("Очередь заказов: заказ не сдался (код " .. tostring(result) .. ").")
                 end
             end
-            C_Timer.After(1, SyncPresence)
+            if jobs.wanted("sync") then jobs.later("sync",1,SyncPresence) end
         elseif event == "CRAFTINGORDERS_CLAIMED_ORDER_UPDATED" then
+            jobs.removed = nil
             C_Timer.After(0.2, OnClaimed)
         elseif event == "TRADE_SKILL_SHOW" then
-            -- Сбор данных: открыл профессию → пробуем проверить заказы покровителей (как CraftSim
-            -- подгружает заказы). Нет заказов / далеко от стола — ничего страшного, просто пропуск.
+            -- Готовый список читаем при ответе Blizzard. Собственный запрос нужен только открытой очереди.
+            jobs.cancel()
             profSession = { t = time(), who = PlayerKey(), ids = {} }
-            C_Timer.After(1.5, function()
-                if scanning or (GetTime() - lastScanAt) < 5 or InCombatLockdown() then return end
+            if (Enabled() and ns.db.features.oqAutoOpen ~= false) or OQ.manualOpen then jobs.later("open",1.5,function()
+                if jobs.current or not jobs.wanted("auto") then return end
                 local prof = Profession()
+                if jobs.active() then return end
                 if prof and C_TradeSkillUI.IsNearProfessionSpellFocus and C_TradeSkillUI.IsNearProfessionSpellFocus(prof) then
                     OQ.Scan(true)
                 end
-            end)
+            end) end
         elseif event == "TRADE_SKILL_CLOSE" then
+            jobs.cancel()
             -- «Слепок» захода: какие заказы были доступны и какие из них сделаны за этот заход.
             local ps = profSession
             profSession = nil
@@ -2787,7 +3061,9 @@ ev:SetScript("OnEvent", function(_, event, ...)
                 ns.Print("Очередь заказов: игра ответила — " .. msg)
             end
         elseif event == "CRAFTINGORDERS_CLAIMED_ORDER_REMOVED" then
-            C_Timer.After(1, SyncPresence)
+            -- У события нет номера. Повтор до следующего взятого заказа уже учтён.
+            if not jobs.removed and jobs.wanted("sync") then jobs.later("sync",1,SyncPresence) end
+            jobs.removed = true
         elseif event == "CRAFTINGORDERS_CLAIM_ORDER_RESPONSE" then
             local result, orderID = ...
             local e = FindEntry(orderID)
@@ -2817,9 +3093,12 @@ if C_TradeSkillUI and C_TradeSkillUI.CraftRecipe and hooksecurefunc then
 end
 
 ns.RegisterMessage("RAINON_DB_READY", function() DB() end)
-ns.RegisterMessage("RAINON_REAPPLY", function() HookProfessions() end)
-ns.RegisterEvent("ADDON_LOADED", function(name)
-    if name == "Blizzard_Professions" then HookProfessions() end
+ns.RegisterMessage("RAINON_DB_READY", HookProfessions)
+ns.OnAddon("Blizzard_Professions", HookProfessions)
+ns.RegisterEvent("TRADE_SKILL_DATA_SOURCE_CHANGED", function()
+    jobs.cancel()
+    Status("")
+    Refresh()
 end)
 
 
@@ -3091,6 +3370,7 @@ function OQ.MakeShoppingList()
         return
     end
     -- нужно по профессиям столов, у которых сейчас стоим (заказы «к работе» в очереди)
+    if not jobs.active() then ns.Print("Очередь заказов: сначала «Обновить»."); return end
     local need = {}   -- [prof][itemID] = сколько нужно
     for _, e in ipairs(entries) do
         if e.ok and e.state == "wait" and e.plan then

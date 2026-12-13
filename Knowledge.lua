@@ -823,8 +823,17 @@ function Knowledge:Render()
     frame:SetHeight(72 + HEADER_H + rows * ROW_H)
 end
 
+local refreshTimer
 function Knowledge:Refresh()
-    if frame and frame:IsShown() then self:Render() end
+    if refreshTimer or not (frame and frame:IsShown()) then return end
+    refreshTimer = C_Timer.NewTimer(0.1, function()
+        refreshTimer = nil
+        if frame:IsShown() then self:Render() end
+    end)
+end
+
+function Knowledge:NeedsCalendar()
+    return frame and frame:IsShown() and ns.db.knowledge.columns.darkmoon
 end
 
 -- ------- окно -------------------------------------------------------------
@@ -864,6 +873,7 @@ local function OpenColumnsMenu(anchor)
                     function() return ns.db.knowledge.columns[c.key] end,
                     function()
                         ns.db.knowledge.columns[c.key] = not ns.db.knowledge.columns[c.key]
+                        if c.key == "darkmoon" and Knowledge:NeedsCalendar() then ns.Tools.RefreshDarkmoon() end
                         Knowledge:Render()
                         return MenuResponse and MenuResponse.Refresh
                     end)
@@ -1398,8 +1408,12 @@ local function CreateWindow()
     f.Empty:Hide()
 
     f:SetScript("OnShow", function()
+        if Knowledge:NeedsCalendar() then ns.Tools.RefreshDarkmoon() end
         RequestAccountCurrency()
         Knowledge:Render()
+    end)
+    f:HookScript("OnHide", function()
+        if refreshTimer then refreshTimer:Cancel(); refreshTimer = nil end
     end)
 
     frame = f
@@ -1424,17 +1438,14 @@ end
 
 function Knowledge:Open()
     if InCombatLockdown() then return end
-    if ns.Tools and ns.Tools.RefreshDarkmoon then ns.Tools.RefreshDarkmoon() end
     if not frame then CreateWindow() end
     frame:Show()
 end
 
 -- Обновление таблицы, пока окно открыто (данные приходят из Roster-событий).
 local function refreshIfShown() Knowledge:Refresh() end
-ns.RegisterEvent("QUEST_LOG_UPDATE", refreshIfShown)
 ns.RegisterEvent("ACCOUNT_CHARACTER_CURRENCY_DATA_RECEIVED", refreshIfShown)
 ns.RegisterEvent("CURRENCY_DISPLAY_UPDATE", refreshIfShown)
-ns.RegisterMessage("RAINON_REAPPLY", refreshIfShown)
 
 function Knowledge:OpenWithProfession()
     if not (ns.ProfEnabled() and ns.db and ns.db.knowledge.autoOpen) then return end

@@ -291,7 +291,7 @@ end
 -- Тикер скана Blizzard-сумок/банка (только когда Баганатор НЕ используется).
 local scanTicker
 local function StartScanLoop()
-    if baganatorReady or not GlowEnabled() then return end
+    if baganatorReady or not GlowEnabled() or #ScanRoots() == 0 then return end
     RefreshBank()
     if not scanTicker then
         scanTicker = C_Timer.NewTicker(1, function()
@@ -306,14 +306,16 @@ local function StartScanLoop()
 end
 
 -- Хук на показ сумок Blizzard — чтобы ловить открытие сумок (без Баганатора).
-local bagsHooked = false
+local bagsHooked = {}
 local function HookBagFrames()
-    if bagsHooked then return end
+    if baganatorReady then return end
     for _, name in ipairs({ "ContainerFrameCombinedBags", "ContainerFrame1" }) do
         local f = _G[name]
-        if f and f.HookScript then
-            f:HookScript("OnShow", function() C_Timer.After(0.05, StartScanLoop) end)
-            bagsHooked = true
+        if f and f.HookScript and not bagsHooked[f] then
+            f:HookScript("OnShow", function()
+                if GlowEnabled() and not baganatorReady then C_Timer.After(0.05, StartScanLoop) end
+            end)
+            bagsHooked[f] = true
         end
     end
 end
@@ -321,7 +323,7 @@ end
 ns.RegisterEvent("BANKFRAME_OPENED", function()
     RebuildProfs()
     EnsureBaganator()
-    C_Timer.After(0.1, StartScanLoop)
+    if GlowEnabled() and not baganatorReady then C_Timer.After(0.1, StartScanLoop) end
 end)
 ns.RegisterEvent("BANKFRAME_CLOSED", function()
     if scanTicker then scanTicker:Cancel(); scanTicker = nil end
@@ -338,7 +340,7 @@ local function OnProfChanged()
     RebuildProfs()
     RequestBaganatorRefresh()
 end
-ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
+ns.RegisterEvent("PLAYER_LOGIN", function()
     RebuildProfs()
     EnsureBaganator()
     HookBagFrames()
@@ -381,10 +383,8 @@ ns.RegisterEvent("QUEST_LOG_UPDATE", function()
     C_Timer.After(0.3, OnQuestFlagsMaybeChanged)
 end)
 
-ns.RegisterMessage("RAINON_REAPPLY", function()
-    EnsureBaganator()
-    HookBagFrames()
-end)
+ns.OnAddon("Baganator", EnsureBaganator)
+ns.OnAddon("Blizzard_UIPanels_Game", HookBagFrames)
 
 ns.RegisterMessage("RAINON_PROFESSIONS_TOGGLED", function()
     if GlowEnabled() then

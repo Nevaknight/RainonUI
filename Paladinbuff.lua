@@ -234,7 +234,6 @@ ns.RegisterEvent("PLAYER_REGEN_ENABLED", function()
     end
     Apply()
 end)
-ns.RegisterMessage("RAINON_REAPPLY", Apply)
 
 -- Главный триггер: проверка готовности (перед пуллом). Именно тут решаем —
 -- бафф отсутствует или скоро истечёт (<30 мин): показываем иконку. Так мы не

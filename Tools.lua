@@ -465,16 +465,16 @@ ns.RegisterEvent("CHAT_MSG_SYSTEM", function(msg)
 end)
 
 -- Перерыв (таймер босс-мода DBM / BigWigs)
-local bossModHooked = false
-local function HookBossMods()
-    if bossModHooked then return end
+local dbmHooked, bwHooked = false, false
+local function HookBossMods(source)
+    if not enabled("breaktimer") then return end
     local function StartBreak(seconds)
         if not enabled("breaktimer") then return end
         stBreak:Activate(tonumber(seconds))
         ns.PlayFile(SOUND.breaktimer)
     end
-    if _G.DBM and _G.DBM.RegisterCallback then
-        bossModHooked = true
+    if source ~= "BigWigs" and not dbmHooked and _G.DBM and _G.DBM.RegisterCallback then
+        dbmHooked = true
         _G.DBM:RegisterCallback("DBM_TimerStart", function(_, id, msg, timer)
             local sId, sMsg = tostring(id or ""), tostring(msg or "")
             if sId:lower():find("break") or sMsg:find("Break") or sMsg:find("Перерыв") then
@@ -485,14 +485,16 @@ local function HookBossMods()
             if tostring(id or ""):lower():find("break") then stBreak:Deactivate() end
         end)
     end
-    if _G.BigWigsLoader and _G.BigWigsLoader.RegisterMessage then
-        bossModHooked = true
+    if source ~= "DBM-Core" and not bwHooked and _G.BigWigsLoader and _G.BigWigsLoader.RegisterMessage then
+        bwHooked = true
         _G.BigWigsLoader.RegisterMessage({}, "BigWigs_StartBreak", function(_, _, seconds)
             StartBreak(seconds)
         end)
     end
 end
-ns.RegisterMessage("RAINON_REAPPLY", HookBossMods)
+ns.RegisterMessage("RAINON_DB_READY", HookBossMods)
+ns.OnAddon("DBM-Core", HookBossMods)
+ns.OnAddon("BigWigs", HookBossMods)
 
 -- =========================================================================
 -- ТЕКСТЫ ОПОВЕЩЕНИЙ (вертикальный список по центру)
@@ -889,7 +891,7 @@ ns.RegisterMessage("RAINON_DB_READY", function()
         end
     end
 end)
-ns.RegisterMessage("RAINON_REAPPLY", HookEditMode)
+ns.OnAddon("Blizzard_EditMode", HookEditMode)
 
 -- ТАЙМЕР БОЯ (StartCombatTimer/StopCombatTimer + события ENCOUNTER/REGEN)
 -- перенесён в Архив (1.5.0). См. Архив/CombatTimer.lua.
@@ -1054,10 +1056,11 @@ end
 ns.Tools.RefreshDarkmoon = ScanDarkmoonCalendar
 function ns.Tools.IsDarkmoonOpen() return dmOpen end
 
-ns.RegisterEvent("PLAYER_ENTERING_WORLD", ScanDarkmoonCalendar)
 ns.RegisterEvent("CALENDAR_UPDATE_EVENT_LIST", function()
+    if dmScanning or not (ns.Knowledge and ns.Knowledge:NeedsCalendar()) then return end
+    local previous = dmOpen
     ScanDarkmoonCalendar()
-    if ns.Knowledge and ns.Knowledge.Refresh then ns.Knowledge:Refresh() end
+    if previous ~= dmOpen then ns.Knowledge:Refresh() end
 end)
 
 
@@ -1381,14 +1384,13 @@ CreateMover("readybar", "Полоса готовности", READYBAR_BASE_W, 24
 
 -- Универсальный перенос окна Blizzard на позицию мувера. Blizzard
 -- переанкоривает такие окна при каждом показе — возвращаем на место
--- пользователя (HookScript OnShow + hooksecurefunc SetPoint с защитой
--- от зацикливания). Фреймы из ленивых аддонов подхватываются через
--- RAINON_REAPPLY (срабатывает на каждом ADDON_LOADED).
+-- пользователя. Защита от повторного SetPoint действует до конца Apply.
 local function SetupBlizzardFrameMover(frameName, posKey, enableKey)
-    local applying = false
+    local applying, deferred, hooked = false, false, false
     local function Apply()
         local f = _G[frameName]
         if not f or not enabled(enableKey) then return end
+        if InCombatLockdown() and f.IsProtected and f:IsProtected() then deferred = true; return end
         applying = true
         local x, y, s = GetSavedPos(posKey)
         f:SetScale(s)
@@ -1396,9 +1398,9 @@ local function SetupBlizzardFrameMover(frameName, posKey, enableKey)
         f:SetPoint("CENTER", UIParent, "CENTER", x / s, y / s)
         applying = false
     end
-    local hooked = false
-    ns.RegisterMessage("RAINON_REAPPLY", function()
-        if hooked then return end
+    local function Install()
+        if not enabled(enableKey) then return end
+        if hooked then Apply(); return end
         local f = _G[frameName]
         if not f or not f.HookScript then return end
         hooked = true
@@ -1407,8 +1409,14 @@ local function SetupBlizzardFrameMover(frameName, posKey, enableKey)
             if not applying then Apply() end
         end)
         Apply()
+    end
+    local owner = enableKey == "keystone" and "Blizzard_ChallengesUI"
+        or enableKey == "bonusroll" and "Blizzard_UIPanels_Game" or "Blizzard_FrameXML"
+    ns.OnAddon(owner, Install)
+    ns.RegisterEvent("PLAYER_REGEN_ENABLED", function()
+        if deferred then deferred = false; Apply() end
     end)
-    return Apply
+    return Install
 end
 
 -- Бонусная добыча: окно броска (BonusRollFrame), окно выигранного
@@ -1473,6 +1481,7 @@ function ns.Tools.OnToggle(key, state)
     -- (02.11) флакон / раскалывание — слоты плашки «Предметы профессии»: и вкл., и выкл. — пересчёт плашки
     if key == "prof_phial" or key == "prof_essence" then UpdateProfBuffs(); return end
     if state then
+        if key == "breaktimer" then HookBossMods() end
         if key == "curr_moxie" then UpdateMoxie() end
         if key == "bonusroll" then ApplyBonusAll() end
         if key == "keystone" then ApplyKeystone() end
@@ -1908,10 +1917,7 @@ ns.Tools.InstallCDMSounds = InstallCDMSounds
 -- Стандартный CDM = аддон Blizzard_CooldownViewer (грузится по требованию).
 -- Ставим хук, когда он готов: пробуем на входе и ловим его ADDON_LOADED.
 ns.RegisterEvent("PLAYER_LOGIN", InstallCDMSounds)
-ns.RegisterEvent("PLAYER_ENTERING_WORLD", InstallCDMSounds)
-ns.RegisterEvent("ADDON_LOADED", function(name)
-    if name == "Blizzard_CooldownViewer" then InstallCDMSounds() end
-end)
+ns.OnAddon("Blizzard_CooldownViewer", InstallCDMSounds)
 
 -- [ТЕСТОВАЯ ФУНКЦИЯ] /rscdm — проверка интеграции со стандартным CDM.
 SLASH_RAINONCDM1 = "/rscdm"
@@ -2078,7 +2084,7 @@ end
 local announceHooked = false
 local bwAnnounceListener = {}
 local function HookAnnounce()
-    if announceHooked then return end
+    if announceHooked or not (ns.db and ns.db.features.dungeonAnnounceOn) then return end
     if _G.BigWigsLoader and _G.BigWigsLoader.RegisterMessage then
         announceHooked = true
         _G.BigWigsLoader.RegisterMessage(bwAnnounceListener, "BigWigs_StartBar",
@@ -2089,7 +2095,11 @@ local function HookAnnounce()
             function() OnBWStopAll() end)
     end
 end
-ns.RegisterMessage("RAINON_REAPPLY", HookAnnounce)
+function ns.Tools.UpdateAnnounce()
+    if ns.db.features.dungeonAnnounceOn then HookAnnounce() else OnBWStopAll() end
+end
+ns.RegisterMessage("RAINON_DB_READY", HookAnnounce)
+ns.OnAddon("BigWigs", HookAnnounce)
 -- Прячем виджет по окончании боя/подземелья (если что-то осталось висеть).
 ns.RegisterEvent("ENCOUNTER_END", OnBWStopAll)
 

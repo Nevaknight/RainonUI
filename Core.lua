@@ -466,25 +466,28 @@ end)
 -- -------------------------------------------------------------------------
 -- Старт
 -- -------------------------------------------------------------------------
+-- Инициализация уже загруженных окон выполняется в RAINON_DB_READY.
+local dependencies = {}
+function ns.OnAddon(name, fn)
+    local list = dependencies[name] or {}
+    dependencies[name] = list
+    list[#list + 1] = fn
+end
+
 ns.RegisterEvent("ADDON_LOADED", function(name)
     if name == ADDON_NAME then
         ns.InitDB()
         ns.SendMessage("RAINON_DB_READY")
-    elseif ns.db and type(name) == "string"
-        and (name:find("^Blizzard_")           -- ленивые модули Blizzard
-             or name:find("DBM") or name:find("BigWigs")) then
-        -- Повторно применяем скрытие/хуки ТОЛЬКО когда догружаются модули
-        -- Blizzard (в них лениво создаются наши целевые фреймы — профессии,
-        -- эпохальный ключ, бонусный бросок) или босс-моды (для таймера
-        -- перерыва). На ПОСТОРОННИЕ аддоны (WeeklyKnowledge и любые другие)
-        -- мы не реагируем и в них не лезем.
-        ns.SendMessage("RAINON_REAPPLY")
+    elseif ns.db and dependencies[name] then
+        for _, fn in ipairs(dependencies[name]) do
+            local ok, err = pcall(fn, name)
+            if not ok then geterrorhandler()(err) end
+        end
     end
 end)
 
 local greeted = false
 ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
-    ns.SendMessage("RAINON_REAPPLY")
     if not greeted then
         greeted = true
         ns.Print("загружен. Настройки: " .. ns.C("FFFF00", "/rainon") ..

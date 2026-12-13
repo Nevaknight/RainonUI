@@ -1,17 +1,8 @@
 -- =========================================================================
 -- RainonUI / MDTTooltip: наш блок в подсказке Mythic Dungeon Tools.
 --
--- ЧТО ДЕЛАЕТ: когда игрок наводит курсор на противника на карте MDT, MDT
--- показывает свою модель-подсказку (глобальный фрейм "MDTModelTooltip") и
--- заполняет её моделью моба: tooltip.Model:SetCreature(npcID). Мы вешаем
--- пост-хук на SetCreature, ловим npcID и, если он есть в NOTES, дорисовываем
--- снизу свою маленькую рамку с заметкой.
---
--- ПОЧЕМУ ТАК (а не hooksecurefunc(MDT, "DisplayBlipTooltip")): в текущей MDT
--- (ветка Midnight) НЕТ глобала _G.MDT — внутренняя таблица приватная, наружу
--- отдаётся только proxy MythicDungeonToolsAPI без DisplayBlipTooltip. Поэтому
--- цепляемся за то, что MDT называет ГЛОБАЛЬНО: фрейм "MDTModelTooltip" и его
--- .Model:SetCreature(npcID). Это стабильный публичный якорь.
+-- MDT 6.3.35 создаёт карточку при наведении. Берём ID из её blip.data.
+-- Для старых версий остаётся перехват MDTModelTooltip.Model:SetCreature.
 --
 -- БЕЗОПАСНОСТЬ:
 --  * фреймы MDT НЕ трогаем — только hooksecurefunc/HookScript (пост-хуки);
@@ -196,50 +187,60 @@ local function InstallTooltipHook()
     return true
 end
 
--- -------------------------------------------------------------------------
--- Запуск. Фрейм "MDTModelTooltip" MDT строит ЛЕНИВО — только при первом
--- открытии окна MDT, и это может случиться в ЛЮБОЙ момент сессии.
---
--- Поэтому таймер работает БЕЗ лимита по времени и сам гасится в тот же миг,
--- как хук поставлен. Раньше стоял предел ~60 сек после каждого входа в мир:
--- если игрок открывал MDT позже этого окна, фрейм появлялся уже после того,
--- как таймер сдался, и заметки не грузились всю сессию (до /reload или смены
--- зоны, где окно проб открывалось заново). Стоимость опроса — один поиск
--- глобала раз в 2 сек, только пока хук не встал; после — тикер выключен.
---
--- Тикер один (без дублей на каждый loading screen) и не запускается, если
--- аддон MythicDungeonTools не загружен (тогда фрейма не будет вовсе).
--- -------------------------------------------------------------------------
-local installTicker
+-- В MDT 6 подсказка создаётся при первом наведении внутри MDTFrame.
+local installTicker, watched, card, childCount
+local function StopWaiting()
+    if installTicker then installTicker:Cancel(); installTicker = nil end
+end
 
-local function MDTLoaded()
-    if C_AddOns and C_AddOns.IsAddOnLoaded then
-        return C_AddOns.IsAddOnLoaded("MythicDungeonTools")
+local function UpdateCard()
+    local data = card and card.blip and card.blip.data
+    local id = data and data.id
+    if issecretvalue and issecretvalue(id) then HideNote(); return end
+    local note = Enabled() and card and card:IsShown() and NOTES[tonumber(id)]
+    if note then ShowNote(card, note) else HideNote() end
+end
+
+local function TryInstall()
+    if not Enabled() or hooked then StopWaiting(); return end
+    if InstallTooltipHook() then StopWaiting(); return end
+    local root = _G.MDTFrame
+    if not root then return end
+    if not watched then
+        watched = true
+        root:HookScript("OnHide", StopWaiting)
+        root:HookScript("OnShow", function() ns.MDTNotes.Refresh() end)
     end
-    return true -- не можем проверить — не мешаем попыткам
+    if not root:IsShown() then StopWaiting(); return end
+    local count = root:GetNumChildren()
+    if count and count == childCount then return end
+    childCount = count
+    for _, child in ipairs({root:GetChildren()}) do
+        if child.kind == "hover" and child.model then
+            card, hooked = child, true
+            StopWaiting()
+            hooksecurefunc(card, "Show", UpdateCard)
+            card:HookScript("OnHide", HideNote)
+            UpdateCard()
+            return
+        end
+    end
 end
 
 local function StartInstall()
-    if not Enabled() then return end
-    if InstallTooltipHook() then return end
-    if installTicker or not MDTLoaded() then return end
-    if not C_Timer or not C_Timer.NewTicker then return end
-    installTicker = C_Timer.NewTicker(2, function()
-        if InstallTooltipHook() then
-            if installTicker then installTicker:Cancel(); installTicker = nil end
-        end
-    end)
+    if not Enabled() then StopWaiting(); HideNote(); return end
+    if hooked then if card then UpdateCard() end; return end
+    if C_AddOns and C_AddOns.IsAddOnLoaded then
+        if not C_AddOns.IsAddOnLoaded("MythicDungeonTools") then return end
+        if MythicDungeonToolsAPI and MythicDungeonToolsAPI.RegisterUIInitializer
+            and not C_AddOns.IsAddOnLoaded("MythicDungeonTools_UI") and not MDTModelTooltip then return end
+    end
+    TryInstall()
+    if hooked or installTicker or (watched and not MDTFrame:IsShown()) then return end
+    installTicker = C_Timer.NewTicker((MDTFrame or MythicDungeonToolsAPI) and 0.5 or 2, TryInstall)
 end
 
-ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
-    if not hooked then StartInstall() end
-end)
-
--- Публичное: галка «ВКЛ модуль» дёргает Refresh при переключении.
--- Вкл — пробуем поставить хук; выкл — прячем заметку (хук, если уже стоит,
--- сам проверит Enabled() и ничего не покажет).
-ns.MDTNotes = {
-    Refresh = function()
-        if Enabled() then StartInstall() else HideNote() end
-    end,
-}
+ns.MDTNotes = { Refresh = StartInstall }
+ns.RegisterEvent("PLAYER_LOGIN", StartInstall)
+ns.OnAddon("MythicDungeonTools", StartInstall)
+ns.OnAddon("MythicDungeonTools_UI", StartInstall)

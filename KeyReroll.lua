@@ -273,6 +273,9 @@ local function DiagRender()
     KR.ShowMessage(table.concat(L, "\n"), 30)
 end
 local function DiagVerdict()
+    if not diag.level or diag.onTime == nil then
+        diag.verdict = ns.C("FF5555", "→ игра ещё не сообщила результат забега."); return
+    end
     if not diag.onTime then
         diag.verdict = ns.C("FF5555", "→ напоминания не будет: пройдено НЕ в тайм."); return
     end
@@ -304,85 +307,71 @@ local function ReadCompletion()
 end
 KR.ReadCompletion = ReadCompletion
 
-local function RunEndTest()
-    local level, onTime = ReadCompletion()
-    diag = { level = level, onTime = onTime, keyRead = false }
-    DiagRender()
-    local tries = { 1.5, 3, 5, 8 }
-    local finished = false
-    local function attempt(isLast)
-        if finished then return end
-        -- дочитываем результат забега, если на событии он был пустой
-        if type(diag.level) ~= "number" then
-            local l2, o2 = ReadCompletion()
-            if type(l2) == "number" then diag.level, diag.onTime = l2, o2 end
-        end
-        local lvl, map
-        if KR.ReadOwnedKeystone then lvl, map = KR.ReadOwnedKeystone() end
-        if lvl and map then
-            finished = true
-            diag.keyLvl, diag.keyMap, diag.keyRead = lvl, map, true
-            DiagVerdict(); DiagRender()
-        elseif isLast then
-            finished = true
-            diag.keyRead = true
-            DiagVerdict(); DiagRender()
-        end
-    end
-    for idx, d in ipairs(tries) do
-        C_Timer.After(d, function() attempt(idx == #tries) end)
-    end
-end
-
--- -------------------------------------------------------------------------
--- Логика после завершения ключа
--- -------------------------------------------------------------------------
-local completion
-
--- Новый ключ прилетает не сразу после `CHALLENGE_MODE_COMPLETED` (API пустой,
--- предмет появляется чуть позже). Раньше был один таймер 1.5с — он часто не
--- успевал, и окно «Смени ключ» не показывалось. Ловим момент получения ключа
--- ТАК ЖЕ, как это делают BigWigs/LibKeystone: слушаем `ITEM_CHANGED`/`ITEM_PUSH`
--- (обмен ключа у НПЦ / выпадение из сундука) + держим несколько ретраев по
--- таймеру. Как только ключ прочитался — перепроверяем и снимаем слежку.
+-- Ключ и результат приходят независимо. Диагностика использует те же чтения.
+local completion, handled
 local keyWatch = CreateFrame("Frame")
+local checks, itemCheck = {}
+local function StopItems()
+    keyWatch:UnregisterEvent("ITEM_CHANGED")
+    keyWatch:UnregisterEvent("ITEM_PUSH")
+    if itemCheck then itemCheck:Cancel(); itemCheck = nil end
+end
 local function WatchKey(on)
-    if on then
-        keyWatch:RegisterEvent("ITEM_CHANGED")
-        keyWatch:RegisterEvent("ITEM_PUSH")
-        keyWatch:RegisterEvent("PLAYER_LEAVING_WORLD")
-    else
+    if not on then
+        StopItems()
+        for _, timer in ipairs(checks) do timer:Cancel() end
+        checks, completion = {}, nil
         keyWatch:UnregisterAllEvents()
+        return
     end
+    keyWatch:RegisterEvent("ITEM_CHANGED")
+    keyWatch:RegisterEvent("ITEM_PUSH")
+    keyWatch:RegisterEvent("PLAYER_LEAVING_WORLD")
 end
 KR.WatchKey = WatchKey
+function KR.UpdateChecks()
+    if not completion then return end
+    if not (ns.db and ns.db.features and ns.db.features.keyReroll) then completion.remind = false end
+    if not EndTestOn() then diag = nil end
+    if not completion.remind and not diag then WatchKey(false) end
+end
 keyWatch:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LEAVING_WORLD" then WatchKey(false); return end
-    C_Timer.After(1, function() KR.CheckAfterRun() end)  -- дать API обновиться
+    if completion and not completion.keyLvl and not itemCheck then
+        itemCheck = C_Timer.NewTimer(1, function() itemCheck = nil; KR.CheckAfterRun() end)
+    end
 end)
-
-local function ScheduleKeyCheck()
-    for _, d in ipairs({ 1.5, 3, 5, 8 }) do C_Timer.After(d, KR.CheckAfterRun) end
-end
-
-ns.RegisterEvent("CHALLENGE_MODE_COMPLETED", function()
-    -- Принудительно обновляем данные M+ (как делает BigWigs перед показом ключей):
-    -- сразу после забега `GetOwnedKeystone*` бывает пустым, и новый ключ не читается.
-    -- Дальше ключ добираем ретраями (ScheduleKeyCheck / RunEndTest).
-    if C_MythicPlus and C_MythicPlus.RequestMapInfo then pcall(C_MythicPlus.RequestMapInfo) end
-    -- [ТЕСТ] диагностика конвейера проверки ключа — до гейта keyReroll (галка теста отдельная).
-    if EndTestOn() then RunEndTest() end
-    if not (ns.db and ns.db.features and ns.db.features.keyReroll) then return end
-    -- На самом событии GetCompletionInfo обычно ещё пуст (nil) — дочитаем в
-    -- CheckAfterRun по ретраям. Здесь берём то, что уже готово.
+local function ReadResult(run)
     local level, onTime = ReadCompletion()
-    completion = { level = level, onTime = onTime }
-    WatchKey(true)       -- слушаем получение нового ключа (как BigWigs/LibKeystone)
-    ScheduleKeyCheck()   -- + ретраи по таймеру
+    if type(level) == "number" and level > 0 then
+        run.level, run.onTime = level, onTime
+    end
+end
+ns.RegisterEvent("CHALLENGE_MODE_START", function()
+    handled, diag = nil, nil
+    if completion then WatchKey(false) end
+end)
+ns.RegisterEvent("CHALLENGE_MODE_COMPLETED", function()
+    local reroll = ns.db and ns.db.features and ns.db.features.keyReroll
+    local test = EndTestOn()
+    if handled or not (reroll or test or ns.TrackWeeklyKey) then return end
+    handled = true
+    if C_MythicPlus and C_MythicPlus.RequestMapInfo then pcall(C_MythicPlus.RequestMapInfo) end
+    if not (reroll or test) then return end
+    local run = { remind = reroll }
+    ReadResult(run)
+    if not test and run.onTime == false then return end
+    completion = run
+    diag = test and run or nil
+    if diag then DiagRender() end
+    WatchKey(true)
+    for _, d in ipairs({ 1.5, 3, 5, 8 }) do
+        checks[#checks+1] = C_Timer.NewTimer(d, function()
+            if completion == run then KR.CheckAfterRun(d == 8) end
+        end)
+    end
 end)
 
--- Скан сумок на эпохальный ключ (как в BigWigs): C_Container + IsItemKeystoneByID,
--- уровень/подземелье из itemLink (поля 4/5). Возвращает level, mapID.
 local function ScanBagKeystone()
     local getSlots = C_Container and C_Container.GetContainerNumSlots
     local getID    = C_Container and C_Container.GetContainerItemID
@@ -418,23 +407,32 @@ local function ReadOwnedKeystone()
 end
 KR.ReadOwnedKeystone = ReadOwnedKeystone
 
-function KR.CheckAfterRun()
-    if not (ns.db and ns.db.features and ns.db.features.keyReroll) then return end
-    local lvl, map = ReadOwnedKeystone()
-    if type(lvl) ~= "number" or type(map) ~= "number" or lvl <= 0 or map <= 0 then
-        return  -- ключ ещё не прочитался → ждём следующий ITEM_*-триггер / ретрай
+function KR.CheckAfterRun(last)
+    KR.UpdateChecks()
+    local run = completion
+    if not run then return end
+    if run.onTime == nil then ReadResult(run) end
+    if not diag and run.onTime == false then WatchKey(false); return end
+    if not run.keyLvl then
+        local lvl, map = ReadOwnedKeystone()
+        if lvl and map and lvl > 0 and map > 0 then
+            run.keyLvl, run.keyMap = lvl, map
+            StopItems()
+        end
     end
-    WatchKey(false)  -- ключ есть — решение принимаем сейчас, слежку снимаем
-
-    -- Результат забега на событии мог не успеть прочитаться — дочитываем сейчас.
-    if not (completion and type(completion.level) == "number") then
-        local l2, o2 = ReadCompletion()
-        if type(l2) == "number" then completion = { level = l2, onTime = o2 } end
+    if not diag and run.keyLvl and run.level and run.keyLvl > run.level then WatchKey(false); return end
+    if not last and (not run.keyLvl or run.onTime == nil) then return end
+    if diag then
+        diag.keyRead = true
+        DiagVerdict()
+        DiagRender()
+        diag = nil
     end
-
-    -- Условие 1: пройдено В ТАЙМ и свой ключ в сумках ≤ уровня пройденного.
-    if not (completion and completion.onTime) then return end
-    if type(completion.level) ~= "number" or lvl > completion.level then return end
+    local lvl, map = run.keyLvl, run.keyMap
+    -- После последнего таймера позднюю выдачу предмета ловим только по событию.
+    if not lvl and run.remind and run.onTime then return end
+    WatchKey(false)
+    if not (run.remind and run.onTime and lvl) or lvl > run.level then return end
 
     local lines = {}
     local name = DungeonInfo(map)

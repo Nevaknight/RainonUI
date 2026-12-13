@@ -385,40 +385,29 @@ end
 -- -------------------------------------------------------------------------
 -- События: скан при открытии профессии / обновлении рецептов / квестах
 -- -------------------------------------------------------------------------
-local function scanAndRefresh()
-    Roster.ScanCurrent()
-    if ns.Knowledge and ns.Knowledge.Refresh then ns.Knowledge:Refresh() end
+local pending, entered
+local function ScheduleScan(delay)
+    if pending then return end
+    pending = C_Timer.NewTimer(delay, function()
+        pending = nil
+        Roster.ScanCurrent()
+        if ns.Knowledge then ns.Knowledge:Refresh() end
+    end)
 end
 
-ns.RegisterEvent("TRADE_SKILL_SHOW", scanAndRefresh)
-ns.RegisterEvent("TRADE_SKILL_LIST_UPDATE", scanAndRefresh)
-ns.RegisterEvent("TRADE_SKILL_DATA_SOURCE_CHANGED", scanAndRefresh)
-ns.RegisterEvent("QUEST_TURNED_IN", scanAndRefresh)
-
--- Флаг «недельное задание выполнено» у C_QuestLog проставляется чуть ПОЗЖЕ, чем
--- приходит QUEST_TURNED_IN, поэтому одиночного скана по сдаче не хватало —
--- иногда таблица обновлялась только после релога. Досканируем по
--- QUEST_LOG_UPDATE (момент реальной смены флага) с дебаунсом, как это делает
--- WeeklyKnowledge (bucket QUEST_COMPLETE+QUEST_LOG_UPDATE+QUEST_TURNED_IN).
-local qluScheduled = false
-ns.RegisterEvent("QUEST_LOG_UPDATE", function()
-    if qluScheduled then return end
-    qluScheduled = true
-    C_Timer.After(0.5, function()
-        qluScheduled = false
-        scanAndRefresh()
-    end)
-end)
+for _, event in ipairs({"TRADE_SKILL_SHOW", "TRADE_SKILL_LIST_UPDATE", "TRADE_SKILL_DATA_SOURCE_CHANGED",
+    "QUEST_TURNED_IN", "QUEST_LOG_UPDATE"}) do
+    ns.RegisterEvent(event, function() ScheduleScan(0.5) end)
+end
 
 ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
-    C_Timer.After(2, function()
-        Roster.ScanCurrent()
-        Roster.UpdateMinimap()
-    end)
-end)
-ns.RegisterMessage("RAINON_REAPPLY", function()
-    Roster.ScanCurrent()
+    if entered then return end
+    entered = true
     Roster.UpdateMinimap()
+    -- Ранний снимок для таблицы, второй после получения флагов и зарядов.
+    if pending then pending:Cancel(); pending = nil end
+    Roster.ScanCurrent()
+    ScheduleScan(2)
 end)
 
 

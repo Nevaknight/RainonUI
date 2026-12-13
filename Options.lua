@@ -1276,7 +1276,9 @@ local function CreateOptionsWindow()
         ProfFeatureCB("oqAutoOpen", "Авто: Открытие окон «Очередь заказов» и «Знания и заряды»",
             "Открыл вкладку заказов «Клиент» — справа открывается очередь заказов, окно «Знания и заряды»" ..
             " прячется. Вернулся к крафту — очередь закрывается, «Знания и заряды» возвращается" ..
-            " (или открывается, если включено «Открывать с профессией»).")
+            " (или открывается, если включено «Открывать с профессией»).", function()
+                if ns.OrderQueue and ns.OrderQueue.RefreshWatcher then ns.OrderQueue.RefreshWatcher() end
+            end)
 
         -- (02.11) Очередь заказов: технические настройки (перенесены из окна очереди).
         do
@@ -2065,6 +2067,7 @@ local function CreateOptionsWindow()
         annCB.Text:SetFontObject("GameFontHighlight")
         annCB:SetScript("OnClick", function(self)
             ns.db.features.dungeonAnnounceOn = self:GetChecked() and true or false
+            ns.Tools.UpdateAnnounce()
         end)
 
         -- Галка «Другие роли» справа от «ВКЛ анонс»: вкл — анонс работает и для
@@ -2276,6 +2279,7 @@ local function CreateOptionsWindow()
         rrCB.Text:SetFontObject("GameFontHighlight")
         rrCB:SetScript("OnClick", function(self)
             ns.db.features.keyReroll = self:GetChecked() and true or false
+            if ns.KeyReroll and ns.KeyReroll.UpdateChecks then ns.KeyReroll.UpdateChecks() end
         end)
         y = y - 34
 
@@ -2290,6 +2294,7 @@ local function CreateOptionsWindow()
         rrTestCB.Text:SetFontObject("GameFontHighlight")
         rrTestCB:SetScript("OnClick", function(self)
             ns.db.features.keyRerollEndTest = self:GetChecked() and true or false
+            if ns.KeyReroll and ns.KeyReroll.UpdateChecks then ns.KeyReroll.UpdateChecks() end
         end)
         y = y - 34
 
@@ -2671,7 +2676,10 @@ SlashCmdList.RAINONUI = ToggleOptions
 
 -- Если другой аддон перехватил /rs — забираем команду себе после входа
 -- в мир (хэш слэш-команд перезаписывается напрямую).
-ns.RegisterMessage("RAINON_REAPPLY", function()
+ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
+    local hash = _G.hash_SlashCmdList
+    if SlashCmdList.RAINONUI == ToggleOptions and hash and hash["/RS"] == ToggleOptions
+        and hash["/RAINON"] == ToggleOptions then return end
     SlashCmdList.RAINONUI = ToggleOptions
     if _G.hash_SlashCmdList then
         _G.hash_SlashCmdList["/RS"] = ToggleOptions

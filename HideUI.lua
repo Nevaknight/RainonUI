@@ -198,6 +198,11 @@ local function ApplyKey(key)
         pcall(SPECIAL[key])
     end
 
+    local classToken = PRD_CLASS[key]
+    if classToken then
+        playerClass = playerClass or select(2, UnitClass("player"))
+        if playerClass and playerClass ~= classToken then pendingPaths[key] = nil; return end
+    end
     local missing
     local list = FRAMES[key]
     if list then
@@ -210,9 +215,7 @@ local function ApplyKey(key)
     end
 
     -- Новый Personal Resource Display (12.0)
-    local classToken = PRD_CLASS[key]
     if classToken then
-        playerClass = playerClass or select(2, UnitClass("player"))
         if playerClass == classToken then
             local prd = _G.PersonalResourceDisplayFrame
             local container = prd and prd.ClassFrameContainer
@@ -231,14 +234,25 @@ end
 -- Снятие галки: возвращаем скрытые элементы обратно (без /reload, где можно).
 -- Хук OnShow больше не прячет их (проверяет ns.db.hide[key], уже false), а мы
 -- дополнительно показываем те, что сейчас скрыты.
+local retryTimer
+local function StopIfReady()
+    if retryTimer and not next(pendingPaths) then retryTimer:Cancel(); retryTimer = nil end
+end
+
 local function Unhide(key)
+    pendingPaths[key] = nil
+    StopIfReady()
     specialApplied[key] = nil
     if SPECIAL_UNDO[key] then pcall(SPECIAL_UNDO[key]) end
     local frames = keyFrames[key]
     if frames then
         for _, f in ipairs(frames) do
-            combatQueue[f] = nil
-            if f.Show then pcall(f.Show, f) end
+            if InCombatLockdown() and f.IsProtected and f:IsProtected() then
+                combatQueue[f] = "show"
+            else
+                combatQueue[f] = nil
+                if f.Show then pcall(f.Show, f) end
+            end
         end
     end
     -- Для «особых» ключей без обратного действия (баннер боссов) нужен /reload.
@@ -249,40 +263,47 @@ local function Unhide(key)
 end
 
 local function ApplyAll()
-    for key in pairs(ns.defaults.hide) do
-        ApplyKey(key)
+    if not (ns.db and ns.db.hide) then return end
+    for key, on in pairs(ns.db.hide) do
+        if on and (FRAMES[key] or SPECIAL[key]) then ApplyKey(key) end
     end
 end
 
 -- Повторы для фреймов, создающихся позже (аналог задержки WeakAuras)
 local RETRY_DELAYS = { 1, 3, 8, 20 }
-local retryScheduled = false
-
-local function RetryPending(step)
-    local anyMissing = false
-    for key, list in pairs(pendingPaths) do
-        if list and #list > 0 then
-            ApplyKey(key)
-            if pendingPaths[key] and #pendingPaths[key] > 0 then
-                anyMissing = true
-            end
+local function ScheduleRetry(step)
+    if retryTimer or not next(pendingPaths) or not RETRY_DELAYS[step] then return end
+    retryTimer = C_Timer.NewTimer(RETRY_DELAYS[step], function()
+        retryTimer = nil
+        for key in pairs(pendingPaths) do
+            if IsHideOn(key) then ApplyKey(key) else pendingPaths[key] = nil end
         end
-    end
-    local nextDelay = RETRY_DELAYS[step + 1]
-    if anyMissing and nextDelay then
-        C_Timer.After(nextDelay, function() RetryPending(step + 1) end)
-    else
-        retryScheduled = false
-    end
+        ScheduleRetry(step + 1)
+    end)
 end
 
 local function ApplyWithRetries()
     ApplyAll()
-    if not retryScheduled then
-        retryScheduled = true
-        C_Timer.After(RETRY_DELAYS[1], function() RetryPending(1) end)
-    end
+    StopIfReady()
+    ScheduleRetry(1)
 end
+
+local function ApplySingle(key)
+    ApplyKey(key)
+    if pendingPaths[key] then ScheduleRetry(1) else StopIfReady() end
+end
+
+local function Await(addon, keys)
+    ns.OnAddon(addon, function()
+        for key in pairs(keys) do
+            if pendingPaths[key] and IsHideOn(key) then ApplySingle(key) end
+        end
+    end)
+end
+Await("Blizzard_PersonalResourceDisplay", PRD_CLASS)
+Await("Blizzard_MajorFactions", { factiontoast = true })
+Await("Blizzard_FrameXML", { talkinghead = true, event = true, bossbanner = true })
+Await("Blizzard_ObjectiveTracker", { dailyquest = true })
 
 -- =========================================================================
 -- Режим настройки: крестики скрытия прямо на элементах интерфейса.
@@ -329,7 +350,7 @@ local function MakeSetupCross(key)
     bg:SetColorTexture(0, 0, 0, 0.5)
     x:SetScript("OnClick", function()
         if ns.db and ns.db.hide then ns.db.hide[key] = true end
-        ApplyKey(key)
+        ApplySingle(key)
         x:Hide()
     end)
     x:SetScript("OnEnter", function(self)
@@ -373,20 +394,21 @@ local function SetSetupMode(on)
 end
 
 ns.HideUI = {
-    ApplyKey = ApplyKey,
+    ApplyKey = ApplySingle,
     ApplyAll = ApplyWithRetries,
     SetSetupMode = SetSetupMode,
     Unhide = Unhide,
 }
 
 -- Восстанавливаем режим настройки после входа в мир, если он был включён.
-ns.RegisterEvent("PLAYER_ENTERING_WORLD", function()
-    if ns.db and ns.db.features and ns.db.features.hideSetupMode then
-        C_Timer.After(2, function() SetSetupMode(true) end)
+ns.RegisterEvent("PLAYER_LOGIN", function()
+    ApplyWithRetries()
+    if ns.db and ns.db.features.hideSetupMode then
+        C_Timer.After(2, function()
+            if ns.db.features.hideSetupMode then SetSetupMode(true) end
+        end)
     end
 end)
-
-ns.RegisterMessage("RAINON_REAPPLY", ApplyWithRetries)
 
 -- Edit Mode может заново показать управляемые фреймы при смене макета,
 -- смена специализации пересоздаёт классовые ресурсы.
@@ -397,8 +419,8 @@ end)
 
 -- Конец боя — скрываем то, что нельзя было трогать в бою
 ns.RegisterEvent("PLAYER_REGEN_ENABLED", function()
-    for frame in pairs(combatQueue) do
-        pcall(frame.Hide, frame)
+    for frame, action in pairs(combatQueue) do
+        if action == "show" then pcall(frame.Show, frame) else pcall(frame.Hide, frame) end
     end
     wipe(combatQueue)
 end)

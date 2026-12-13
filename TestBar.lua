@@ -216,11 +216,10 @@ ns.RegisterEvent("UNIT_SPELLCAST_SUCCEEDED", function(unit, _, spellID)
 end)
 ns.RegisterEvent("PLAYER_SPECIALIZATION_CHANGED", function() TB.Refresh() end)
 ns.RegisterEvent("TRAIT_CONFIG_UPDATED", function() TB.Refresh() end)
-ns.RegisterMessage("RAINON_REAPPLY", function() TB.Refresh() end)
 
 -- Строим полосу ЗАРАНЕЕ (на входе), чтобы она была зарегистрирована в EditMode и
 -- показывалась в редакторе для перемещения/размера БЕЗ предварительного запуска.
-ns.RegisterEvent("PLAYER_LOGIN", function() BuildBar() end)
+ns.RegisterEvent("PLAYER_LOGIN", function() BuildBar(); TB.Refresh() end)
 ns.RegisterMessage("RAINON_DB_READY", function() BuildBar() end)
 
 -- -------------------------------------------------------------------------
